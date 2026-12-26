@@ -20,7 +20,8 @@ public class SlottedPageTest {
 
         // write 3 variable-length rows to Page 0 and close the DB
         try (DiskManager diskManager = new DiskManager(dbFile)) {
-            SlottedPage page = new SlottedPage(0);
+            Page rawPage = new Page(0);
+            SlottedPage page = new SlottedPage(rawPage, true);
 
             slot0 = page.insertString("Row zero");
             slot1 = page.insertString("A significantly longer second row stored inside the same 4KB page");
@@ -52,7 +53,8 @@ public class SlottedPageTest {
         int freePointerAfterCompact;
 
         try (DiskManager diskManager = new DiskManager(dbFile)) {
-            SlottedPage page = new SlottedPage(0);
+            Page rawPage = new Page(0);
+            SlottedPage page = new SlottedPage(rawPage, true);
 
             slot0 = page.insertString("Keep me zero");
             slot1 = page.insertString("Delete me - I am a very long string taking up lots of wasted space!");

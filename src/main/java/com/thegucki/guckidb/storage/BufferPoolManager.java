@@ -6,13 +6,9 @@ import java.util.*;
 public class BufferPoolManager {
     private final DiskManager diskManager;
 
-    // Fixed-size array of memory framed
     private final Frame[] frames;
-    // Maps pageId > frameId
     private final Map<Integer, Integer> pageTable = new HashMap<>();
-    // free frame indices not yet holding any page
     private final Deque<Integer> freeFrames = new ArrayDeque<>();
-    // unpinned frame indices eligible for evicion (front = least recendly used)
     private final LinkedList<Integer> replacer = new LinkedList<>();
 
     public BufferPoolManager(DiskManager diskManager, int poolSize) {
@@ -25,10 +21,10 @@ public class BufferPoolManager {
     }
 
     /**
-     * Returns the SlottedPage for pageId, loading it from disk if needed
-     * Increments the page's pinCount so it wont be evicted while in use
+     * Returns the Page for pageId, loading it from disk if needed
+     * Increments the page's pinCount so it won't be evicted while in use
      */
-    public SlottedPage fetchPage(int pageId) throws IOException {
+    public Page fetchPage(int pageId) throws IOException {
         // cache hit: already in memory
         if (pageTable.containsKey(pageId)) {
             int frameId = pageTable.get(pageId);
@@ -45,31 +41,28 @@ public class BufferPoolManager {
         }
 
         Frame frame = frames[frameId];
-
         // Evict old page if frame was occupied
         if (frame.page != null) {
             if (frame.isDirty) {
-                diskManager.writePage(frame.page.toRawPage());
+                diskManager.writePage(frame.page);
             }
             pageTable.remove(frame.page.getPageId());
         }
 
         // load requested page from disk into the frame
-        Page rawPage = diskManager.readPage(pageId);
-        SlottedPage slottedPage= new SlottedPage(rawPage);
-
-        frame.page = slottedPage;
+        Page page = diskManager.readPage(pageId);
+        frame.page = page;
         frame.pinCount = 1;
         frame.isDirty = false;
         pageTable.put(pageId, frameId);
 
-        return slottedPage;
+        return page;
     }
 
     /**
-     * Created a brand-new empty SlottedPage in the buffer pool
+     * Created a brand-new empty Page in the buffer pool
      */
-    public SlottedPage newPage(int pageId) throws IOException {
+    public Page newPage(int pageId) throws IOException {
         Integer frameId = findAvailableFrame();
         if (frameId == null) {
             throw new IllegalStateException("Buffer pool is full and all pages are pinned!");
@@ -78,12 +71,12 @@ public class BufferPoolManager {
         Frame frame = frames[frameId];
         if (frame.page != null) {
             if (frame.isDirty) {
-                diskManager.writePage(frame.page.toRawPage());
+                diskManager.writePage(frame.page);
             }
             pageTable.remove(frame.page.getPageId());
         }
 
-        SlottedPage newPage = new SlottedPage(pageId);
+        Page newPage = new Page(pageId);
         frame.page = newPage;
         frame.pinCount = 1;
         frame.isDirty = true; // brand-new page should be flushed to disk
@@ -128,7 +121,7 @@ public class BufferPoolManager {
         }
         Frame frame = frames[frameId];
         if (frame.isDirty && frame.page != null) {
-            diskManager.writePage(frame.page.toRawPage());
+            diskManager.writePage(frame.page);
             frame.isDirty = false;
         }
     }
@@ -147,13 +140,13 @@ public class BufferPoolManager {
             return freeFrames.removeFirst();
         }
         if (!replacer.isEmpty()) {
-            return replacer.removeFirst(); // Evictsleast recently used unpinned frame
+            return replacer.removeFirst(); // Evicts least recently used unpinned frame
         }
         return null;
     }
 
     private static class Frame {
-        SlottedPage page;
+        Page page;
         int pinCount = 0;
         boolean isDirty = false;
     }

@@ -19,17 +19,18 @@ public class SlottedPage {
     private final ByteBuffer buffer;
 
     // Creates a brand-new empty slotted page
-    public SlottedPage(int pageId) {
-        this.pageId = pageId;
-        this.buffer = ByteBuffer.allocate(PAGE_SIZE);
-        setSlotCount(0);
-        setFreeSpacePointer(PAGE_SIZE);
+    public SlottedPage(Page rawPage, boolean initialize) {
+        this.pageId = rawPage.getPageId();
+        this.buffer = rawPage.getBuffer();
+        if (initialize) {
+            setSlotCount(0);
+            setFreeSpacePointer(PAGE_SIZE);
+        }
     }
 
     // Wraps an existing Page read from DiskManager
     public SlottedPage(Page rawPage) {
-        this.pageId = rawPage.getPageId();
-        this.buffer = rawPage.getBuffer();
+        this(rawPage, false);
     }
 
     public int getPageId() {
