@@ -4,6 +4,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 
 public class SlottedPage {
+    private static final int DELETED_LENGTH = -1;
     public static final int PAGE_SIZE = 4096;
 
     // Header layout [slotCount (4 bytes)][freeSpacePointer (4bytes)]
@@ -100,15 +101,38 @@ public class SlottedPage {
         return slotCount; // new slotId
     }
 
-    // reads the raw bytes stored at slotId
+    /**
+     * Marks a slot as deleted (tombstoned)
+     * External (pageId, slotId) references to all other rows remain valid
+     */
+    public void delete(int slotId) {
+        validateSlotId(slotId);
+        int slotEntryOffset = HEADER_SIZE + (slotId * SLOT_SIZE);
+        buffer.putInt(slotEntryOffset + 4, DELETED_LENGTH);
+    }
+
+    /**
+     * Returns true if the slot exists and has not been deleted
+     */
+    public boolean isDeleted(int slotId) {
+        validateSlotId(slotId);
+        int slotEntryOffset = HEADER_SIZE + (slotId * SLOT_SIZE);
+        return buffer.getInt(slotEntryOffset + 4) == DELETED_LENGTH;
+    }
+
+    /**
+     * Reads the raw bytes stored at slotId, or returns null if deleted
+     */
     public byte[] get(int slotId) {
-        if (slotId < 0 || slotId >= getSlotCount()) {
-            throw new IndexOutOfBoundsException("Invalid slotId: " + slotId);
-        }
+        validateSlotId(slotId);
 
         int slotEntryOffset = HEADER_SIZE + (slotId * SLOT_SIZE);
         int rowOffset = buffer.getInt(slotEntryOffset);
         int rowLength = buffer.getInt(slotEntryOffset + 4);
+
+        if (rowLength == DELETED_LENGTH) {
+            return null; // Row was deleted
+        }
 
         byte[] data = new byte[rowLength];
         buffer.position(rowOffset);
@@ -123,6 +147,60 @@ public class SlottedPage {
     }
 
     public String getString(int slotId) {
-        return new String(get(slotId), StandardCharsets.UTF_8);
+        byte[] data = get(slotId);
+        return data == null ? null : new String(get(slotId), StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Compacts the page by rewriting all mlive rows tightly against PAGE_SIZE
+     * Keeps every slotId stable while reclaiming fragmented space from deleted rows
+     */
+    public void compact() {
+        int slotCount = getSlotCount();
+        ByteBuffer tempBuffer = ByteBuffer.allocate(PAGE_SIZE);
+        int newFreeSpacePointer = PAGE_SIZE;
+
+        // Walk through every slot; copy only live rows into tempBuffer from the end backward
+        for (int slotId = 0; slotId < slotCount; slotId++) {
+            int slotEntryOffset = HEADER_SIZE + (slotId * SLOT_SIZE);
+            int rowOffset = buffer.getInt(slotEntryOffset);
+            int rowLength = buffer.getInt(slotEntryOffset + 4);
+
+            if (rowLength == DELETED_LENGTH) {
+                // Keep the tombstone in the slot array so latere slotIds dont shift
+                tempBuffer.putInt(slotEntryOffset, 0);
+                tempBuffer.putInt(slotEntryOffset + 4, DELETED_LENGTH);
+                continue;
+            }
+
+            // Copy live row bytes to their new packed location
+            newFreeSpacePointer -= rowLength;
+            byte[] rowData = new byte[rowLength];
+            buffer.position(rowOffset);
+            buffer.get(rowData);
+
+            tempBuffer.position(newFreeSpacePointer);
+            tempBuffer.put(rowData);
+
+            // update the slot entry with the new offset
+            tempBuffer.putInt(slotEntryOffset, newFreeSpacePointer);
+            tempBuffer.putInt(slotEntryOffset + 4, rowLength);
+        }
+
+        // Write the updated header into tempBuffer
+        tempBuffer.putInt(SLOT_COUNT_OFFSET, slotCount);
+        tempBuffer.putInt(FREE_SPACE_POINTER_OFFSET, newFreeSpacePointer);
+
+        // Replace the contents of our main buffer with the compacted page
+        tempBuffer.clear();
+        buffer.clear();
+        buffer.put(tempBuffer);
+        buffer.rewind();
+    }
+
+    private void validateSlotId(int slotId) {
+        if (slotId < 0 || slotId >= getSlotCount()) {
+            throw new IndexOutOfBoundsException("Invalid slotId: " + slotId);
+        }
     }
 }

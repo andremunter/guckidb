@@ -6,7 +6,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.file.Path;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.*;
 
 public class SlottedPageTest {
 
@@ -38,6 +38,51 @@ public class SlottedPageTest {
             assertEquals("Row zero", loadedPage.getString(slot0));
             assertEquals("A significantly longer second row stored inside the same 4KB page", loadedPage.getString(slot1));
             assertEquals("End", loadedPage.getString(slot2));
+        }
+    }
+
+    @Test
+    void deleteAndCompactReclaimsSpaceWhileKeepingSlotIdsStable(@TempDir Path tempDir) throws IOException {
+        Path dbFile = tempDir.resolve("compact.db");
+
+        int slot0;
+        int slot1;
+        int slot2;
+        int freePointerBeforeCompact;
+        int freePointerAfterCompact;
+
+        try (DiskManager diskManager = new DiskManager(dbFile)) {
+            SlottedPage page = new SlottedPage(0);
+
+            slot0 = page.insertString("Keep me zero");
+            slot1 = page.insertString("Delete me - I am a very long string taking up lots of wasted space!");
+            slot2 = page.insertString("Keep me two");
+
+            freePointerBeforeCompact = page.getFreeSpacePointer();
+
+            // Delete the large middle row
+            page.delete(slot1);
+            assertNull(page.getString(slot1));
+            assertTrue(page.isDeleted(slot1));
+
+            // Compact the page to reclaim dead bytes of slot 1
+            page.compact();
+            freePointerAfterCompact = page.getFreeSpacePointer();
+
+            assertTrue(freePointerAfterCompact > freePointerBeforeCompact,
+                    "freeSpacePointer should move toward 4096 after compaction");
+
+            diskManager.writePage(page.toRawPage());
+        }
+
+        // reopen and verify everything persisted correctly
+        try (DiskManager diskManager = new DiskManager(dbFile)) {
+            SlottedPage loaded = new SlottedPage(diskManager.readPage(0));
+
+            assertEquals(3, loaded.getSlotCount());
+            assertEquals("Keep me zero", loaded.getString(slot0));
+            assertNull(loaded.getString(slot1));
+            assertEquals("Keep me two", loaded.getString(slot2));
         }
     }
 }
