@@ -5,7 +5,6 @@ import java.util.*;
 
 public class BufferPoolManager {
     private final DiskManager diskManager;
-    private final int poolSize;
 
     // Fixed-size array of memory framed
     private final Frame[] frames;
@@ -18,7 +17,6 @@ public class BufferPoolManager {
 
     public BufferPoolManager(DiskManager diskManager, int poolSize) {
         this.diskManager = diskManager;
-        this.poolSize = poolSize;
         this.frames = new Frame[poolSize];
         for (int i = 0; i < poolSize; i++) {
             frames[i] = new Frame();
