@@ -26,4 +26,3 @@ The storage engine foundation is implemented and tested:
 
 ## License
 Copyright (c) 2026 André Munter. All rights reserved. See [LICENSE](LICENSE) for details.
-```[cite: 1, 2, 4, 5, 6, 7]
