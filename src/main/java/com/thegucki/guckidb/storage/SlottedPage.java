@@ -148,7 +148,7 @@ public class SlottedPage {
 
     public String getString(int slotId) {
         byte[] data = get(slotId);
-        return data == null ? null : new String(get(slotId), StandardCharsets.UTF_8);
+        return data == null ? null : new String(data, StandardCharsets.UTF_8);
     }
 
     /**
