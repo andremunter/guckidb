@@ -82,4 +82,8 @@ public class BTreeLeafPage {
         buffer.putInt(dst + 4, buffer.getInt(src + 4));
         buffer.putInt(dst + 8, buffer.getInt(src + 8));
     }
+
+    public void setKeyCount(int count) {
+        buffer.putInt(KEY_COUNT_OFFSET, count);
+    }
 }
