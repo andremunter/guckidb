@@ -144,8 +144,8 @@ public class BTreeIndex {
         int promotedKey = rightLeaf.getKey(0);
         int leftPageId = leftLeaf.getPageId();
 
-        bpm.unpinPage(leftPageId, false);
-        bpm.unpinPage(rightPageId, false);
+        bpm.unpinPage(leftPageId, true);
+        bpm.unpinPage(rightPageId, true);
 
         // promote the separator key upward
         if (parentPath.isEmpty()) {
