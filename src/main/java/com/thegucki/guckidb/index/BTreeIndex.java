@@ -75,7 +75,8 @@ public class BTreeIndex {
             int pageType = page.getBuffer().getInt(0);
 
             if (pageType == BTreeLeafPage.PAGE_TYPE_LEAF) {
-                break; // keep this leaf pinned for the scan loop below
+                bpm.unpinPage(currentPageId, false);
+                break;
             }
 
             BTreeInternalPage internal = new BTreeInternalPage(page, false);
