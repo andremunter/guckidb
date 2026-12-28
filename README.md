@@ -36,3 +36,7 @@ The storage engine and B+ Tree indexing layers are implemented and tested:
 Run the test suite with:
 ```bash
 ./gradlew test
+```
+
+## License
+Copyright (c) 2026 André Munter. All rights reserved. See [LICENSE](LICENSE) for details.
