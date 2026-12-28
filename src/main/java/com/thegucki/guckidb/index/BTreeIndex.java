@@ -5,7 +5,9 @@ import com.thegucki.guckidb.storage.Page;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
+import java.util.List;
 
 public class BTreeIndex {
     public record RecordId(int pageId, int slotId) {}
@@ -55,6 +57,57 @@ public class BTreeIndex {
             bpm.unpinPage(currentPageId, false);
             currentPageId = childPageId;
         }
+    }
+
+    /**
+     * Returns all RecordIds whose keys fall in [startKey, endKey] (inclusive), in sorted order
+     */
+    public List<RecordId> rangeScan(int startKey, int endKey) throws IOException {
+        List<RecordId> results = new ArrayList<>();
+        if (startKey > endKey) {
+            return results;
+        }
+
+        // descend to the starting leaf
+        int currentPageId = rootPageId;
+        while (true) {
+            Page page = bpm.fetchPage(currentPageId);
+            int pageType = page.getBuffer().getInt(0);
+
+            if (pageType == BTreeLeafPage.PAGE_TYPE_LEAF) {
+                break; // keep this leaf pinned for the scan loop below
+            }
+
+            BTreeInternalPage internal = new BTreeInternalPage(page, false);
+            int childPage = internal.lookupChild(startKey);
+            bpm.unpinPage(currentPageId, false);
+            currentPageId = childPage;
+        }
+
+        // Walk across leaves following nextLeafPageId untul key > endKey
+        while (currentPageId != BTreeLeafPage.NO_NEXT_PAGE) {
+            Page page = bpm.fetchPage(currentPageId);
+            BTreeLeafPage leaf = new BTreeLeafPage(page, false);
+            int count = leaf.getKeyCount();
+
+            for (int i = 0; i < count; i++) {
+                int key = leaf.getKey(i);
+                if (key < startKey) {
+                    continue;
+                }
+                if (key > endKey) {
+                    bpm.unpinPage(currentPageId, false);
+                    return results;
+                }
+                results.add(new RecordId(leaf.getDataPageId(i), leaf.getSlotId(i)));
+            }
+
+            int nextLeafId = leaf.getNextLeafPageId();
+            bpm.unpinPage(currentPageId, false);
+            currentPageId = nextLeafId;
+        }
+
+        return results;
     }
 
     /**

@@ -7,6 +7,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -39,6 +40,27 @@ public class BTreeIndexTest {
             }
 
             assertNull(index.search(9999));
+            bpm.flushAllPages();
+        }
+    }
+
+    @Test
+    void rangeScanWalksAcrossSplitLeavesInSortedOrder(@TempDir Path tempDir) throws IOException {
+        Path dbFile = tempDir.resolve("btree_range.db");
+
+        try (DiskManager diskManager = new DiskManager(dbFile)) {
+            BufferPoolManager bpm = new BufferPoolManager(diskManager, 10);
+            BTreeIndex index = new BTreeIndex(bpm, 0);
+
+            for (int key = 0; key < 500; key++) {
+                index.insert(key, key / 10, key % 10);
+            }
+
+            List<BTreeIndex.RecordId> results = index.rangeScan(200, 300);
+
+            assertEquals(101, results.size());
+            assertEquals(new BTreeIndex.RecordId(20, 0), results.getFirst());
+            assertEquals(new BTreeIndex.RecordId(30, 0), results.getLast());
             bpm.flushAllPages();
         }
     }
