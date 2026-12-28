@@ -18,9 +18,16 @@ public class BTreeInternalPage {
     private final Page page;
     private final ByteBuffer buffer;
 
+    private final int maxKeys;
+
     public BTreeInternalPage(Page page, boolean initialize) {
+        this(page, initialize, MAX_KEYS);
+    }
+
+    public BTreeInternalPage(Page page, boolean initialize, int maxKeys) {
         this.page = page;
         this.buffer = page.getBuffer();
+        this.maxKeys = maxKeys;
         if (initialize) {
             buffer.putInt(PAGE_TYPE_OFFSET, PAGE_TYPE_INTERNAL);
             buffer.putInt(KEY_COUNT_OFFSET, 0);
@@ -30,6 +37,7 @@ public class BTreeInternalPage {
 
     public int getPageId() { return page.getPageId(); }
     public int getKeyCount() { return buffer.getInt(KEY_COUNT_OFFSET); }
+    public void setKeyCount(int count) { buffer.putInt(KEY_COUNT_OFFSET, count); }
     public int getFirstChild() { return buffer.getInt(FIRST_CHILD_OFFSET); }
     public void setFirstChild(int childPageId) { buffer.putInt(FIRST_CHILD_OFFSET, childPageId); }
 
@@ -59,7 +67,7 @@ public class BTreeInternalPage {
     /** Inserts (separatorKey, rightChildPageId) in sorted order. Returns false if full */
     public boolean insert(int separatorKey, int rightChildPageId) {
         int count = getKeyCount();
-        if (count >= MAX_KEYS) {
+        if (count >= maxKeys) {
             return false;
         }
 

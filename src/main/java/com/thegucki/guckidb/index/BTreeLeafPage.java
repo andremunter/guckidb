@@ -19,9 +19,16 @@ public class BTreeLeafPage {
     private final Page page;
     private final ByteBuffer buffer;
 
+    private final int maxKeys;
+
     public BTreeLeafPage(Page page, boolean initialize) {
+        this(page, initialize, MAX_KEYS);
+    }
+
+    public BTreeLeafPage(Page page, boolean initialize, int maxKeys) {
         this.page = page;
         this.buffer = page.getBuffer();
+        this.maxKeys = maxKeys;
         if (initialize) {
             buffer.putInt(PAGE_TYPE_OFFSET, PAGE_TYPE_LEAF);
             buffer.putInt(KEY_COUNT_OFFSET, 0);
@@ -56,7 +63,7 @@ public class BTreeLeafPage {
     /** Inserts (key, dataPageId, slotId) in sorted order. Return false if full */
     public boolean insert(int key, int dataPageId, int slotId) {
         int count = getKeyCount();
-        if (count >= MAX_KEYS) {
+        if (count >= maxKeys) {
             return false;
         }
 

@@ -64,4 +64,33 @@ public class BTreeIndexTest {
             bpm.flushAllPages();
         }
     }
+
+    @Test
+    void cascadingSplitsCreateMultiLevelTree(@TempDir Path tempDir) throws IOException {
+        Path dbFile = tempDir.resolve("btree_multilevel.db");
+
+        try (DiskManager diskManager = new DiskManager(dbFile)) {
+            BufferPoolManager bpm = new BufferPoolManager(diskManager, 10);
+            BTreeIndex index = new BTreeIndex(bpm, 0, 4 , 4);
+
+            int initialRoot = index.getRootPageId();
+
+            for (int key = 0; key < 50; key++) {
+                index.insert(key, key / 10, key % 10);
+            }
+
+            assertNotEquals(initialRoot, index.getRootPageId());
+
+            for (int key = 0; key < 50; key++) {
+                assertEquals(new BTreeIndex.RecordId(key / 10, key % 10), index.search(key));
+            }
+
+            List<BTreeIndex.RecordId> all = index.rangeScan(0, 49);
+            assertEquals(50, all.size());
+            assertEquals(new BTreeIndex.RecordId(0, 0), all.getFirst());
+            assertEquals(new BTreeIndex.RecordId(4, 9), all.getLast());
+
+            bpm.flushAllPages();
+        }
+    }
 }
