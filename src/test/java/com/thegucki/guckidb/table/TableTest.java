@@ -4,7 +4,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -65,6 +68,50 @@ public class TableTest {
             assertEquals("Viktor got deleted, so here is Hallis with a longer value", reopenedTable.get(2));
             assertEquals("Andre", reopenedTable.get(3));
             assertEquals(List.of("Viktor got deleted, so here is Hallis with a longer value", "Andre"), reopenedTable.rangeScan(1, 3));
+        }
+    }
+
+    @Test
+    void recoversUnflushedMutationsAfterCrash(@TempDir Path tempDir) throws IOException {
+        Table table = Table.openOrCreate(tempDir, 10);
+        table.insert(1, "Hallis");
+        table.insert(2, "Andre");
+        table.insert(3, "Viktor");
+        table.insert(4, "Fredrik");
+        table.update(3, "Viktor updated");
+        table.delete(1);
+
+        // simulate crash
+        table.simulateCrash();
+
+        //reopen, verify WAL recovered exact state
+        try (Table recoveredTable = Table.openOrCreate(tempDir, 10)) {
+            assertNull(recoveredTable.get(1));
+            assertEquals("Viktor updated", recoveredTable.get(3));
+            assertEquals(List.of("Andre", "Viktor updated", "Fredrik"), recoveredTable.rangeScan(1, 4));
+        }
+    }
+
+    @Test
+    void ignoresTruncatedTrailingWalRecordDuringRecovery(@TempDir Path tempDir) throws IOException {
+        Table table = Table.openOrCreate(tempDir, 10);
+        table.insert(1, "Hallis");
+        table.insert(2, "Ahmet");
+        table.simulateCrash();
+
+        Path walPath = tempDir.resolve("wal.log");
+        ByteBuffer partial = ByteBuffer.allocate(1 + Integer.BYTES + Integer.BYTES + 3);
+        partial.put((byte) 1);
+        partial.putInt(3);
+        partial.putInt(20);
+        partial.put(new byte[] {'a', 'b', 'c'} );
+        Files.write(walPath, partial.array(), StandardOpenOption.APPEND);
+
+        try (Table recovered = Table.openOrCreate(tempDir, 10)) {
+            assertEquals("Hallis", recovered.get(1));
+            assertEquals("Ahmet", recovered.get(2));
+            assertNull(recovered.get(3));
+            assertEquals(List.of("Hallis", "Ahmet"), recovered.rangeScan(1, 3));
         }
     }
 }

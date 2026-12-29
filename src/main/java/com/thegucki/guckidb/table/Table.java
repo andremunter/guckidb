@@ -1,10 +1,7 @@
 package com.thegucki.guckidb.table;
 
 import com.thegucki.guckidb.index.BTreeIndex;
-import com.thegucki.guckidb.storage.BufferPoolManager;
-import com.thegucki.guckidb.storage.DiskManager;
-import com.thegucki.guckidb.storage.Page;
-import com.thegucki.guckidb.storage.SlottedPage;
+import com.thegucki.guckidb.storage.*;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -17,6 +14,7 @@ public class Table implements AutoCloseable {
     private final BufferPoolManager dataBpm;
     private final BufferPoolManager indexBpm;
     private final BTreeIndex treeIndex;
+    private final WriteAheadLog wal;
 
     private int currentDataPageId;
 
@@ -38,6 +36,9 @@ public class Table implements AutoCloseable {
             // data exists, reopen at the last page already on disk
             this.currentDataPageId = existingPages - 1;
         }
+
+        this.wal = new WriteAheadLog(dir.resolve("wal.log"));
+        recoverFromWal();
     }
 
     public static Table openOrCreate(Path dir, int poolSize) throws IOException {
@@ -45,45 +46,18 @@ public class Table implements AutoCloseable {
     }
 
     public void insert(int key, String value) throws IOException {
-        BTreeIndex.RecordId rid = appendRow(value);
-
-        // Insert (key -> dataPageId, slotId) in the B+Tree index
-        treeIndex.insert(key, rid.pageId(), rid.slotId());
+        wal.logInsert(key, value);
+        applyInsert(key, value);
     }
 
     public boolean delete(int key) throws IOException {
-        BTreeIndex.RecordId rid = treeIndex.search(key);
-        if (rid == null) return false;
-
-        Page dataPageRaw = dataBpm.fetchPage(rid.pageId());
-        SlottedPage slottedPage = new SlottedPage(dataPageRaw);
-        if (slottedPage.isDeleted(rid.slotId())) {
-            dataBpm.unpinPage(rid.pageId(), false);
-            return false;
-        }
-
-        slottedPage.delete(rid.slotId());
-        dataBpm.unpinPage(rid.pageId(), true);
-        return true;
+        wal.logDelete(key);
+        return applyDelete(key);
     }
 
     public boolean update(int key, String newValue) throws IOException {
-        BTreeIndex.RecordId oldRid = treeIndex.search(key);
-        if (oldRid == null) return false;
-
-        Page oldPageRaw = dataBpm.fetchPage(oldRid.pageId());
-        SlottedPage oldPage = new SlottedPage(oldPageRaw);
-        if (oldPage.isDeleted(oldRid.slotId())) {
-            dataBpm.unpinPage(oldRid.pageId(), false);
-            return false;
-        }
-
-        // tombstone old version before appending the new
-        oldPage.delete(oldRid.slotId());
-        dataBpm.unpinPage(oldRid.pageId(), true);
-
-        BTreeIndex.RecordId newRid = appendRow(newValue);
-        return treeIndex.update(key, newRid.pageId(), newRid.slotId());
+        wal.logUpdate(key, newValue);
+        return applyUpdate(key, newValue);
     }
 
     public String get(int key) throws IOException {
@@ -114,6 +88,70 @@ public class Table implements AutoCloseable {
     public void flush() throws IOException {
         dataBpm.flushAllPages();
         indexBpm.flushAllPages();
+        wal.clear();
+    }
+
+    private void applyInsert(int key, String value) throws IOException {
+        // guard against dupe keys if partial flush happened before a crash
+        if (treeIndex.search(key) != null) {
+            applyUpdate(key, value);
+            return;
+        }
+
+        BTreeIndex.RecordId rid = appendRow(value);
+        // Insert (key -> dataPageId, slotId) in the B+Tree index
+        treeIndex.insert(key, rid.pageId(), rid.slotId());
+    }
+
+    private boolean applyDelete(int key) throws IOException {
+        BTreeIndex.RecordId rid = treeIndex.search(key);
+        if (rid == null) return false;
+
+        Page dataPageRaw = dataBpm.fetchPage(rid.pageId());
+        SlottedPage slottedPage = new SlottedPage(dataPageRaw);
+        if (slottedPage.isDeleted(rid.slotId())) {
+            dataBpm.unpinPage(rid.pageId(), false);
+            return false;
+        }
+
+        slottedPage.delete(rid.slotId());
+        dataBpm.unpinPage(rid.pageId(), true);
+        return true;
+    }
+
+    private boolean applyUpdate(int key, String newValue) throws IOException {
+        BTreeIndex.RecordId oldRid = treeIndex.search(key);
+        if (oldRid == null) return false;
+
+        Page oldPageRaw = dataBpm.fetchPage(oldRid.pageId());
+        SlottedPage oldPage = new SlottedPage(oldPageRaw);
+        if (oldPage.isDeleted(oldRid.slotId())) {
+            dataBpm.unpinPage(oldRid.pageId(), false);
+            return false;
+        }
+
+        // tombstone old version before appending the new
+        oldPage.delete(oldRid.slotId());
+        dataBpm.unpinPage(oldRid.pageId(), true);
+
+        BTreeIndex.RecordId newRid = appendRow(newValue);
+        return treeIndex.update(key, newRid.pageId(), newRid.slotId());
+    }
+
+    private void recoverFromWal() throws IOException {
+        List<WriteAheadLog.LogRecord> records = wal.readAll();
+        if (records.isEmpty()) return;
+
+        for (WriteAheadLog.LogRecord record : records) {
+            switch (record.opType()) {
+                case INSERT -> applyInsert(record.key(), record.value());
+                case UPDATE -> applyUpdate(record.key(), record.value());
+                case DELETE -> applyDelete(record.key());
+            }
+        }
+
+        // checkpoint recovered state to data.db and index.db, then truncate wal.log
+        flush();
     }
 
     private BTreeIndex.RecordId appendRow(String value) throws IOException {
@@ -142,9 +180,17 @@ public class Table implements AutoCloseable {
         return new BTreeIndex.RecordId(currentDataPageId, slotId);
     }
 
+    /** test helper. closes underlying without flushing dirty pages or clearing wal.log, simulating a crash */
+    void simulateCrash() throws IOException {
+        wal.close();
+        indexDisk.close();
+        dataDisk.close();
+    }
+
     @Override
     public void close() throws IOException {
         flush();
+        wal.close();
         indexDisk.close();
         dataDisk.close();
     }
