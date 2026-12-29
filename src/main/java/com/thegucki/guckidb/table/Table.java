@@ -1,0 +1,110 @@
+package com.thegucki.guckidb.table;
+
+import com.thegucki.guckidb.index.BTreeIndex;
+import com.thegucki.guckidb.storage.BufferPoolManager;
+import com.thegucki.guckidb.storage.DiskManager;
+import com.thegucki.guckidb.storage.Page;
+import com.thegucki.guckidb.storage.SlottedPage;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+public class Table implements AutoCloseable {
+    private final DiskManager dataDisk;
+    private final DiskManager indexDisk;
+    private final BufferPoolManager dataBpm;
+    private final BufferPoolManager indexBpm;
+    private final BTreeIndex treeIndex;
+
+    private int currentDataPageId;
+
+    private Table(Path dir, int poolSize) throws IOException {
+        this.dataDisk = new DiskManager(dir.resolve("data.db"));
+        this.indexDisk = new DiskManager(dir.resolve("index.db"));
+        this.dataBpm = new BufferPoolManager(dataDisk, poolSize);
+        this.indexBpm = new BufferPoolManager(indexDisk, poolSize);
+        this.treeIndex = BTreeIndex.openOrCreate(indexBpm);
+
+        int existingPages = dataDisk.getPageCount();
+        if (existingPages == 0) {
+            // new data file. initialize Page 0 as an empty SlottedPage
+            this.currentDataPageId = 0;
+            Page page0 = dataBpm.newPage(0);
+            new SlottedPage(page0, true);
+            dataBpm.unpinPage(0, true);
+        } else {
+            // data exists, reopen at the last page already on disk
+            this.currentDataPageId = existingPages - 1;
+        }
+    }
+
+    public static Table openOrCreate(Path dir, int poolSize) throws IOException {
+        return new Table(dir, poolSize);
+    }
+
+    public void insert(int key, String value) throws IOException {
+        // try insert data into current SlottedPage
+        Page dataPageRaw = dataBpm.fetchPage(currentDataPageId);
+        SlottedPage dataPage = new SlottedPage(dataPageRaw);
+        int slotId = dataPage.insertString(value);
+
+        // if dataPage is full, allocate new SlottedPage and insert there instead
+        if (slotId == -1) {
+            dataBpm.unpinPage(currentDataPageId, false); // never edited currentDataPage; not dirty
+
+            currentDataPageId++;
+            Page newRawPage = dataBpm.newPage(currentDataPageId);
+            SlottedPage newSlottedPage = new SlottedPage(newRawPage, true);
+            slotId = newSlottedPage.insertString(value);
+            if (slotId == -1) { // -1 = new row is too big to fit the new 4kb page
+                dataBpm.unpinPage(currentDataPageId, true);
+                throw new IllegalArgumentException("Row exceeds 4KB page size");
+            }
+            dataBpm.unpinPage(currentDataPageId, true);
+        } else {
+            dataBpm.unpinPage(currentDataPageId, true);
+        }
+
+        // Insert (key -> dataPageId, slotId) in the B+Tree index
+        treeIndex.insert(key, currentDataPageId, slotId);
+    }
+
+    public String get(int key) throws IOException {
+        BTreeIndex.RecordId rid = treeIndex.search(key);
+        if (rid == null) return null;
+
+        Page dataPageRaw = dataBpm.fetchPage(rid.pageId());
+        SlottedPage slottedPage = new SlottedPage(dataPageRaw);
+        String value = slottedPage.getString(rid.slotId());
+        dataBpm.unpinPage(rid.pageId(), false);
+        return value;
+    }
+
+    public List<String> rangeScan(int startKey, int endKey) throws IOException {
+        List<BTreeIndex.RecordId> recordIds = treeIndex.rangeScan(startKey, endKey);
+        List<String> results = new ArrayList<>(recordIds.size());
+
+        for (BTreeIndex.RecordId rid : recordIds) {
+            Page dataPageRaw = dataBpm.fetchPage(rid.pageId());
+            SlottedPage slottedPage = new SlottedPage(dataPageRaw);
+            String value = slottedPage.getString(rid.slotId());
+            dataBpm.unpinPage(rid.pageId(), false);
+            if (value != null) results.add(value);
+        }
+        return results;
+    }
+
+    public void flush() throws IOException {
+        dataBpm.flushAllPages();
+        indexBpm.flushAllPages();
+    }
+
+    @Override
+    public void close() throws IOException {
+        flush();
+        indexDisk.close();
+        dataDisk.close();
+    }
+}

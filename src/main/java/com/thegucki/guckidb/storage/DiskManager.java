@@ -47,6 +47,8 @@ public class DiskManager implements AutoCloseable {
         return page;
     }
 
+    public int getPageCount() throws IOException { return (int) (channel.size() / Page.PAGE_SIZE); }
+
     @Override
     public void close() throws IOException {
         channel.close();
