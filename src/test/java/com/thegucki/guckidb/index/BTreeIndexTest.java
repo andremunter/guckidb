@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.Buffer;
 import java.nio.file.Path;
 import java.util.List;
 
@@ -90,6 +91,49 @@ public class BTreeIndexTest {
             assertEquals(new BTreeIndex.RecordId(0, 0), all.getFirst());
             assertEquals(new BTreeIndex.RecordId(4, 9), all.getLast());
 
+            bpm.flushAllPages();
+        }
+    }
+
+    @Test
+    void persistsAndReopensAcrossRestart(@TempDir Path tempDir) throws IOException {
+        Path dbFile = tempDir.resolve("persistend.db");
+        int poolSize = 10;
+        int nKeys = 500;
+        int savedRootId;
+
+        // create db, insert 500 keys (triggers split and root promotion), flush and close
+        try (DiskManager diskManager = new DiskManager(dbFile)) {
+            BufferPoolManager bpm = new BufferPoolManager(diskManager, poolSize);
+            BTreeIndex index = BTreeIndex.openOrCreate(bpm);
+
+            for (int key = 0; key < nKeys; key++) {
+                index.insert(key, key / poolSize, key % poolSize);
+            }
+
+            savedRootId = index.getRootPageId();
+            bpm.flushAllPages();
+        }
+
+        // reopen from disk and verify root, all keys and range scan
+        try (DiskManager diskManager = new DiskManager(dbFile)) {
+            BufferPoolManager bpm = new BufferPoolManager(diskManager, poolSize);
+            BTreeIndex reopenedIndex = BTreeIndex.openOrCreate(bpm);
+
+            assertEquals(savedRootId, reopenedIndex.getRootPageId(), "Reopened rootPageId should match");
+
+            for (int key = 0; key < nKeys; key++) {
+                assertEquals(new BTreeIndex.RecordId(key / poolSize, key % poolSize), reopenedIndex.search(key));
+            }
+
+            List<BTreeIndex.RecordId> rangeScan = reopenedIndex.rangeScan(200, 300);
+            assertEquals(101, rangeScan.size());
+            assertEquals(new BTreeIndex.RecordId(20, 0), rangeScan.getFirst());
+            assertEquals(new BTreeIndex.RecordId(30, 0), rangeScan.getLast());
+
+            // verify new inserts after restart continue allocating fresh pageIds
+            reopenedIndex.insert(500, 50, 0);
+            assertEquals(new BTreeIndex.RecordId(50, 0), reopenedIndex.search(500));
             bpm.flushAllPages();
         }
     }

@@ -1,6 +1,7 @@
 package com.thegucki.guckidb.index;
 
 import com.thegucki.guckidb.storage.BufferPoolManager;
+import com.thegucki.guckidb.storage.MetaPage;
 import com.thegucki.guckidb.storage.Page;
 
 import java.io.IOException;
@@ -19,6 +20,8 @@ public class BTreeIndex {
     private final int leafMaxKeys;
     private final int internalMaxKeys;
 
+    private final boolean useMetaPage;
+
     /**
      * Creates a brand-new B+ Tree with a single empty leaf as its root
      */
@@ -32,10 +35,52 @@ public class BTreeIndex {
         this.nextPageId = startPageId + 1;
         this.leafMaxKeys = leafMaxKeys;
         this.internalMaxKeys = internalMaxKeys;
+        this.useMetaPage = false;
 
         Page rootPage = bpm.newPage(rootPageId);
         new BTreeLeafPage(rootPage, true, leafMaxKeys); // initializes PAGE_TYPE_LEAF header
         bpm.unpinPage(rootPageId, true);
+    }
+
+    /** Reopens an existing B+ Tree from its persisted rootPageId and nextPageId */
+    private BTreeIndex(BufferPoolManager bpm, int rootPageId, int nextPageId, int leafMaxKeys, int internalMaxKeys) {
+        this.bpm = bpm;
+        this.rootPageId = rootPageId;
+        this.nextPageId = nextPageId;
+        this.leafMaxKeys = leafMaxKeys;
+        this.internalMaxKeys = internalMaxKeys;
+        this.useMetaPage = true;
+    }
+
+    /** Opens an existing B+ Tree using MetaPage (page0), or initializes a brand-new one, starting at page 1 */
+    public static BTreeIndex openOrCreate(BufferPoolManager bpm) throws IOException {
+        return openOrCreate(bpm, BTreeLeafPage.MAX_KEYS, BTreeInternalPage.MAX_KEYS);
+    }
+
+    public static BTreeIndex openOrCreate(BufferPoolManager bpm, int leafMaxKeys, int internalMaxKeys) throws IOException {
+        Page rawMeta = bpm.fetchPage(MetaPage.META_PAGE_ID);
+        MetaPage metaPage = new MetaPage(rawMeta, false);
+
+        if (metaPage.isValid()) {
+            int rootId = metaPage.getRootPageId();
+            int nextId = metaPage.getNextPageId();
+            bpm.unpinPage(MetaPage.META_PAGE_ID, false);
+            return new BTreeIndex(bpm, rootId, nextId, leafMaxKeys, internalMaxKeys);
+        }
+
+        // brand-new db file. initialize MetaPage on page 0 and root leaf on page 1
+        metaPage = new MetaPage(rawMeta, true);
+        int initialRootId = 1;
+        int initialNextId = 2;
+        metaPage.setRootPageId(initialRootId);
+        metaPage.setNextPageId(initialNextId);
+        bpm.unpinPage(MetaPage.META_PAGE_ID, true);
+
+        Page rootPage = bpm.newPage(initialRootId);
+        new BTreeLeafPage(rootPage, true, leafMaxKeys);
+        bpm.unpinPage(initialRootId, true);
+
+        return new BTreeIndex(bpm, initialRootId, initialNextId, leafMaxKeys, internalMaxKeys);
     }
 
     public int getRootPageId() { return this.rootPageId; }
@@ -211,6 +256,7 @@ public class BTreeIndex {
         bpm.unpinPage(rightPageId, true);
 
         insertIntoParent(leftPageId, promotedKey, rightPageId, parentPath);
+        persistMetaPage();
     }
 
     private void insertIntoParent(int leftChildId, int promotedKey, int rightChildId, Deque<Integer> parentPath) throws IOException {
@@ -295,5 +341,15 @@ public class BTreeIndex {
 
         // Push the promoted key up another level (cascading splits work to any height)
         insertIntoParent(leftPageId, promotedKey, rightPageId, parentPath);
+    }
+
+    private void persistMetaPage() throws IOException {
+        if (!useMetaPage) return;
+
+        Page rawMetaPage = bpm.fetchPage(MetaPage.META_PAGE_ID);
+        MetaPage metaPage = new MetaPage(rawMetaPage, false);
+        metaPage.setRootPageId(rootPageId);
+        metaPage.setNextPageId(nextPageId);
+        bpm.unpinPage(MetaPage.META_PAGE_ID, true);
     }
 }
