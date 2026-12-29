@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.zip.CRC32C;
 
 public class WriteAheadLog implements AutoCloseable {
     public enum OpType {
@@ -26,7 +27,7 @@ public class WriteAheadLog implements AutoCloseable {
                 case 1 -> INSERT;
                 case 2 -> UPDATE;
                 case 3 -> DELETE;
-                default -> throw new IllegalStateException("Unknown WAL opType" + code);
+                default -> throw new IllegalStateException("Unknown WAL opType " + code);
             };
         }
     }
@@ -34,6 +35,7 @@ public class WriteAheadLog implements AutoCloseable {
     public record LogRecord(OpType opType, int key, String value) {}
 
     private static final int HEADER_SIZE = 1 + Integer.BYTES + Integer.BYTES; // 1 + 4 + 4 IS 9 FOR ANYONE ASKING LOL
+    private static final int CRC_SIZE = Integer.BYTES; // 4 bytes, heh :]
     private final FileChannel channel;
 
     public WriteAheadLog(Path walPath) throws IOException {
@@ -62,13 +64,14 @@ public class WriteAheadLog implements AutoCloseable {
 
     /**
      * Reads all complete records from wal.log in order
-     * Stops cleanly if trailing partial record is encountered (e.g., mid-write crash)
+     * Stops cleanly if trailing partial or corrupted/checksum-mismatched records is encountered
      */
     public List<LogRecord> readAll() throws IOException {
         List<LogRecord> records = new ArrayList<>();
         long fileSize = channel.size();
         long pos = 0;
         ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE);
+        CRC32C crc = new CRC32C();
 
         while (pos + HEADER_SIZE <= fileSize) {
             header.clear();
@@ -78,28 +81,42 @@ public class WriteAheadLog implements AutoCloseable {
             }
             header.flip();
 
-            OpType opType = OpType.fromCode(header.get());
+            OpType opType;
+            try {
+                opType = OpType.fromCode(header.get());
+            } catch (IllegalStateException e) {
+                break; // corrupted opType byte
+            }
             int key = header.getInt();
             int valueLen = header.getInt();
 
-            if (valueLen < 0 || pos + HEADER_SIZE + valueLen > fileSize) {
+            if (valueLen < 0 || pos + HEADER_SIZE + valueLen + CRC_SIZE > fileSize) {
                 break; // incomplete payload from a crash mid-append
             }
 
-            String value = null;
-            if (opType != OpType.DELETE) {
-                ByteBuffer payLoad = ByteBuffer.allocate(valueLen);
-                if (readFully(payLoad, pos + HEADER_SIZE) < valueLen) {
-                    break;
-                }
-                payLoad.flip();
-                byte[] bytes = new byte[valueLen];
-                payLoad.get(bytes);
-                value = new String(bytes, StandardCharsets.UTF_8);
+            ByteBuffer tail = ByteBuffer.allocate(valueLen + CRC_SIZE);
+            if (readFully(tail, pos + HEADER_SIZE) < valueLen + CRC_SIZE) {
+                break;
+            }
+            tail.flip();
+
+            byte[] valueBytes = new byte[valueLen];
+            tail.get(valueBytes);
+            int storedCrc = tail.getInt();
+
+            crc.reset();
+            crc.update(header.array(), 0, HEADER_SIZE);
+            crc.update(valueBytes, 0, valueLen);
+            if ((int) crc.getValue() != storedCrc) {
+                break; // checksum mismatch (corrupted / torn write)
             }
 
+            String value = (opType == OpType.DELETE)
+                    ? null
+                    : new String(valueBytes, StandardCharsets.UTF_8);
+
             records.add(new LogRecord(opType, key, value));
-            pos += HEADER_SIZE + valueLen;
+            pos += HEADER_SIZE + valueLen + CRC_SIZE;
         }
 
         return records;
@@ -113,12 +130,18 @@ public class WriteAheadLog implements AutoCloseable {
 
     private void append(OpType opType, int key, String value) throws IOException {
         byte[] valueBytes = (value == null) ? new byte[0] : value.getBytes(StandardCharsets.UTF_8);
-        ByteBuffer buffer = ByteBuffer.allocate(HEADER_SIZE + valueBytes.length);
+        int payLoadAndHeaderLen = HEADER_SIZE + valueBytes.length;
+        ByteBuffer buffer = ByteBuffer.allocate(payLoadAndHeaderLen + CRC_SIZE);
 
         buffer.put(opType.code);
         buffer.putInt(key);
         buffer.putInt(valueBytes.length);
         buffer.put(valueBytes);
+
+        CRC32C crc = new CRC32C();
+        crc.update(buffer.array(), 0, payLoadAndHeaderLen);
+        buffer.putInt((int) crc.getValue());
+
         buffer.flip();
 
         long pos = channel.size();

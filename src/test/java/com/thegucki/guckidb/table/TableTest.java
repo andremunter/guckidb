@@ -114,4 +114,28 @@ public class TableTest {
             assertEquals(List.of("Hallis", "Ahmet"), recovered.rangeScan(1, 3));
         }
     }
+
+    @Test
+    void ignoresCorruptedTrailingWalRecordDuringRecovery(@TempDir Path tempDir) throws IOException {
+        Table table = Table.openOrCreate(tempDir, 10);
+        table.insert(1, "Andre");
+        table.insert(2, "Andre again");
+        table.insert(3, "Andre x3");
+        table.simulateCrash();
+
+        // flip a byte inside the trailing records payloard (just before its 4byte crc)
+        Path walPath = tempDir.resolve("wal.log");
+        byte[] walBytes = Files.readAllBytes(walPath);
+        int corruptedIndex = walBytes.length - Integer.BYTES - 1;
+        walBytes[corruptedIndex] ^= 0xFF;
+        Files.write(walPath, walBytes);
+
+        try (Table recoveredTable = Table.openOrCreate(tempDir, 10)) {
+            assertEquals("Andre", recoveredTable.get(1));
+            assertEquals("Andre again", recoveredTable.get(2));
+            assertNull(recoveredTable.get(3));
+            assertEquals(List.of("Andre", "Andre again"), recoveredTable.rangeScan(1, 3));
+        }
+
+    }
 }
