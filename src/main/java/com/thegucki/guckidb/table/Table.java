@@ -45,30 +45,45 @@ public class Table implements AutoCloseable {
     }
 
     public void insert(int key, String value) throws IOException {
-        // try insert data into current SlottedPage
-        Page dataPageRaw = dataBpm.fetchPage(currentDataPageId);
-        SlottedPage dataPage = new SlottedPage(dataPageRaw);
-        int slotId = dataPage.insertString(value);
-
-        // if dataPage is full, allocate new SlottedPage and insert there instead
-        if (slotId == -1) {
-            dataBpm.unpinPage(currentDataPageId, false); // never edited currentDataPage; not dirty
-
-            currentDataPageId++;
-            Page newRawPage = dataBpm.newPage(currentDataPageId);
-            SlottedPage newSlottedPage = new SlottedPage(newRawPage, true);
-            slotId = newSlottedPage.insertString(value);
-            if (slotId == -1) { // -1 = new row is too big to fit the new 4kb page
-                dataBpm.unpinPage(currentDataPageId, true);
-                throw new IllegalArgumentException("Row exceeds 4KB page size");
-            }
-            dataBpm.unpinPage(currentDataPageId, true);
-        } else {
-            dataBpm.unpinPage(currentDataPageId, true);
-        }
+        BTreeIndex.RecordId rid = appendRow(value);
 
         // Insert (key -> dataPageId, slotId) in the B+Tree index
-        treeIndex.insert(key, currentDataPageId, slotId);
+        treeIndex.insert(key, rid.pageId(), rid.slotId());
+    }
+
+    public boolean delete(int key) throws IOException {
+        BTreeIndex.RecordId rid = treeIndex.search(key);
+        if (rid == null) return false;
+
+        Page dataPageRaw = dataBpm.fetchPage(rid.pageId());
+        SlottedPage slottedPage = new SlottedPage(dataPageRaw);
+        if (slottedPage.isDeleted(rid.slotId())) {
+            dataBpm.unpinPage(rid.pageId(), false);
+            return false;
+        }
+
+        slottedPage.delete(rid.slotId());
+        dataBpm.unpinPage(rid.pageId(), true);
+        return true;
+    }
+
+    public boolean update(int key, String newValue) throws IOException {
+        BTreeIndex.RecordId oldRid = treeIndex.search(key);
+        if (oldRid == null) return false;
+
+        Page oldPageRaw = dataBpm.fetchPage(oldRid.pageId());
+        SlottedPage oldPage = new SlottedPage(oldPageRaw);
+        if (oldPage.isDeleted(oldRid.slotId())) {
+            dataBpm.unpinPage(oldRid.pageId(), false);
+            return false;
+        }
+
+        // tombstone old version before appending the new
+        oldPage.delete(oldRid.slotId());
+        dataBpm.unpinPage(oldRid.pageId(), true);
+
+        BTreeIndex.RecordId newRid = appendRow(newValue);
+        return treeIndex.update(key, newRid.pageId(), newRid.slotId());
     }
 
     public String get(int key) throws IOException {
@@ -99,6 +114,32 @@ public class Table implements AutoCloseable {
     public void flush() throws IOException {
         dataBpm.flushAllPages();
         indexBpm.flushAllPages();
+    }
+
+    private BTreeIndex.RecordId appendRow(String value) throws IOException {
+        // try insert data into current SlottedPage
+        Page dataPageRaw = dataBpm.fetchPage(currentDataPageId);
+        SlottedPage dataPage = new SlottedPage(dataPageRaw);
+        int slotId = dataPage.insertString(value);
+
+        // if dataPage is full, allocate new SlottedPage and insert there instead
+        if (slotId == -1) {
+            dataBpm.unpinPage(currentDataPageId, false); // never edited currentDataPage; not dirty
+
+            currentDataPageId++;
+            Page newRawPage = dataBpm.newPage(currentDataPageId);
+            SlottedPage newSlottedPage = new SlottedPage(newRawPage, true);
+            slotId = newSlottedPage.insertString(value);
+            if (slotId == -1) { // -1 = new row is too big to fit the new 4kb page
+                dataBpm.unpinPage(currentDataPageId, true);
+                throw new IllegalArgumentException("Row exceeds 4KB page size");
+            }
+            dataBpm.unpinPage(currentDataPageId, true);
+        } else {
+            dataBpm.unpinPage(currentDataPageId, true);
+        }
+
+        return new BTreeIndex.RecordId(currentDataPageId, slotId);
     }
 
     @Override

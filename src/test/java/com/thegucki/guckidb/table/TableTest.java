@@ -39,4 +39,32 @@ public class TableTest {
             assertEquals("after-restart", reopenedTable.get(500));
         }
     }
+
+    @Test
+    void updateAndDeletePersistsAcrossRestart(@TempDir Path tempDir) throws IOException {
+        try (Table table = Table.openOrCreate(tempDir, 10)) {
+            table.insert(1, "Viktor");
+            table.insert(2, "Fredrik");
+            table.insert(3, "Andre");
+
+            assertTrue(table.update(2, "Viktor got deleted, so here is Hallis with a longer value"));
+            assertFalse(table.update(999, "missing"));
+
+            assertTrue(table.delete(1));
+            assertFalse(table.delete(1)); // already deleto
+            assertFalse(table.delete(999)); // never existo
+
+            assertNull(table.get(1));
+            assertEquals("Viktor got deleted, so here is Hallis with a longer value", table.get(2));
+            assertEquals(List.of("Viktor got deleted, so here is Hallis with a longer value", "Andre"), table.rangeScan(1, 3));
+        }
+
+        // reopen and verify
+        try (Table reopenedTable = Table.openOrCreate(tempDir, 10)) {
+            assertNull(reopenedTable.get(1));
+            assertEquals("Viktor got deleted, so here is Hallis with a longer value", reopenedTable.get(2));
+            assertEquals("Andre", reopenedTable.get(3));
+            assertEquals(List.of("Viktor got deleted, so here is Hallis with a longer value", "Andre"), reopenedTable.rangeScan(1, 3));
+        }
+    }
 }

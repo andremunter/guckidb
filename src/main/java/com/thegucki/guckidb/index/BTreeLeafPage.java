@@ -37,7 +37,10 @@ public class BTreeLeafPage {
     }
 
     public int getPageId() { return page.getPageId(); }
+
     public int getKeyCount() { return buffer.getInt(KEY_COUNT_OFFSET); }
+    public void setKeyCount(int count) { buffer.putInt(KEY_COUNT_OFFSET, count); }
+
     public int getNextLeafPageId() { return buffer.getInt(NEXT_LEAF_OFFSET); }
     public void setNextLeafPageId(int pageId) { buffer.putInt(NEXT_LEAF_OFFSET, pageId); }
 
@@ -46,6 +49,12 @@ public class BTreeLeafPage {
     public int getKey(int index) { return buffer.getInt(entryOffset(index)); }
     public int getDataPageId(int index) { return buffer.getInt(entryOffset(index) + 4); }
     public int getSlotId(int index) { return buffer.getInt(entryOffset(index) + 8); }
+
+    public void setRecordId(int index, int dataPageId, int slotId) {
+        int target = entryOffset(index);
+        buffer.putInt(target + 4, dataPageId);
+        buffer.putInt(target + 8, slotId);
+    }
 
     /** Binary search returning the index of key, or -1 if not found */
     public int findKeyIndex(int key) {
@@ -90,7 +99,4 @@ public class BTreeLeafPage {
         buffer.putInt(dst + 8, buffer.getInt(src + 8));
     }
 
-    public void setKeyCount(int count) {
-        buffer.putInt(KEY_COUNT_OFFSET, count);
-    }
 }

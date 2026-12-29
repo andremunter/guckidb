@@ -200,6 +200,32 @@ public class BTreeIndex {
         }
     }
 
+    public boolean update(int key, int newDataPageId, int newSlotId) throws IOException {
+        int currentPageId = rootPageId;
+
+        while (true) {
+            Page page = bpm.fetchPage(currentPageId);
+            int pageType = page.getBuffer().getInt(0);
+
+            if (pageType == BTreeLeafPage.PAGE_TYPE_LEAF) {
+                BTreeLeafPage leaf = new BTreeLeafPage(page, false, leafMaxKeys);
+                int idx = leaf.findKeyIndex(key);
+                if (idx == -1) { // not found in leaf, unpin and return
+                    bpm.unpinPage(currentPageId, false);
+                    return false;
+                }
+                leaf.setRecordId(idx, newDataPageId, newSlotId);
+                bpm.unpinPage(currentPageId, true);
+                return true;
+            }
+
+            BTreeInternalPage internal = new BTreeInternalPage(page, false, internalMaxKeys);
+            int childPageId = internal.lookupChild(key);
+            bpm.unpinPage(currentPageId, false);
+            currentPageId = childPageId;
+        }
+    }
+
     private void splitLeafAndInsert(BTreeLeafPage leftLeaf, int newKey, int newDataPageId, int newSlotId, Deque<Integer> parentPath) throws IOException {
         int totalKeys = leftLeaf.getKeyCount() + 1;
         int[] keys = new int[totalKeys];
