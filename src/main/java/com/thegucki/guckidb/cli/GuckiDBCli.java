@@ -140,12 +140,12 @@ public class GuckiDBCli {
         IO.println("Tombstoned slots:   " + s.tombstonedSlots());
         IO.println("WAL size:           " + s.walBytes() + " bytes");
         IO.println(String.format(
-                "Data pool:           hits=%d, misses=%d, evictions=%d (%d/%d)",
+                "Data pool:          hits=%d, misses=%d, evictions=%d (%d/%d)",
                 s.dataPool().hits(), s.dataPool().misses(), s.dataPool().evictions(),
                 s.dataPool().cachedPages(), s.dataPool().poolSize()
         ));
         IO.println(String.format(
-                "Index pool:          hits=%d, misses=%d, evictions=%d (%d/%d)",
+                "Index pool:         hits=%d, misses=%d, evictions=%d (%d/%d)",
                 s.indexPool().hits(), s.indexPool().misses(), s.indexPool().evictions(),
                 s.indexPool().cachedPages(), s.indexPool().poolSize()
         ));
