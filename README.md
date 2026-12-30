@@ -20,15 +20,16 @@ The storage engine, B+ Tree index, crash-safe table layer, and interactive CLI a
 
 ### Table Layer (`table`)
 - **Table (`Table`)**: Ties together `data.db` (`SlottedPage`), `index.db` (`BTreeIndex`), and `wal.log` (`WriteAheadLog`) with automatic WAL replay and checkpointing on open.
-  - Supports `insert`, `get`, `update`, `delete`, `rangeScan`, `stats`, `compact`, and `flush`.
+  - Supports `insert`, `upsert`, `get`, `update`, `delete`, `rangeScan`, `stats`, `compact`, and `flush`.
+  - Strict `insert()` rejects duplicate live keys with `IllegalArgumentException` before writing to the WAL; `upsert()` inserts missing keys or overwrites existing ones (logging `INSERT` or `UPDATE` accordingly).
   - Updates tombstone the old slot and append the new version before updating the index's `RecordId`; deletes tombstone the slot in `SlottedPage`.
+  - Re-inserting a previously deleted key reuses its tombstoned index entry via `applyInsertOrReplace()`, which is also used during WAL replay so recovery remains idempotent after partial flushes.
   - `stats()` reports data/index page counts, live vs. tombstoned slots, WAL byte size, and buffer pool metrics.
   - `compact()` rebuilds fresh, tombstone-free `data.db` and `index.db` files (also purging deleted keys from the index), swaps them in atomically, reopens storage, and clears `wal.log`.
-  - Re-inserting an existing key falls back to `update` so WAL replay remains idempotent after partial flushes.
 
 ### CLI (`cli`)
 - **Interactive REPL (`GuckiDBCli`)**: Built with Java 25 `IO.readln`/`IO.println` on top of `Table`, persisting data to `gucki-db-data` (or a custom directory passed as the first CLI argument).
-  - Supported commands: `INSERT <key> <value>`, `GET <key>`, `UPDATE <key> <value>`, `DELETE <key>`, `SCAN <startKey> <endKey>`, `STATS`, `COMPACT`, `FLUSH`, `HELP`, and `EXIT`.
+  - Supported commands: `INSERT <key> <value>`, `GET <key>`, `UPDATE <key> <value>`, `UPSERT <key> <value>`, `DELETE <key>`, `SCAN <startKey> <endKey>`, `STATS`, `COMPACT`, `FLUSH`, `HELP`, and `EXIT`.
 
 ## Project Structure
 - `storage` — Disk manager, raw page abstraction, slotted-page layout, metadata page, buffer pool manager, and CRC32C write-ahead log
@@ -48,7 +49,7 @@ The storage engine, B+ Tree index, crash-safe table layer, and interactive CLI a
 - [x] Write-Ahead Log (`wal.log`) with `CRC32C` checksums and crash recovery (`WriteAheadLog`)
 - [x] Interactive CLI/REPL (`GuckiDBCli`)
 - [x] Engine metrics (`STATS`) and table-level compaction (`COMPACT`) for tombstone reclamation
-- [ ] Strict `INSERT` duplicate rejection vs. explicit `UPSERT`
+- [x] Strict `INSERT` duplicate rejection vs. explicit `UPSERT`
 - [ ] Transactions (`BEGIN` / `COMMIT` / `ROLLBACK`)
 - [ ] Schemas and binary tuple serialization
 - [ ] Volcano-style execution engine (Scan, Filter, Project, Join)

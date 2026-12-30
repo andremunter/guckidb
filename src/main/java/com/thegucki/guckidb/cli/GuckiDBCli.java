@@ -52,6 +52,7 @@ public class GuckiDBCli {
                 case "INSERT"   -> handleInsert(table, parts);
                 case "GET"      -> handleGet(table, parts);
                 case "UPDATE"   -> handleUpdate(table, parts);
+                case "UPSERT"   -> handleUpsert(table, parts);
                 case "DELETE"   -> handleDelete(table, parts);
                 case "SCAN"     -> handleScan(table, parts);
                 case "STATS"    -> handleStats(table);
@@ -82,6 +83,17 @@ public class GuckiDBCli {
         String value = parts[2];
         table.insert(key, value);
         IO.println("OK! Inserted key '" + key + "' with value '" + value + "'");
+    }
+
+    private static void handleUpsert(Table table, String[] parts) throws IOException {
+        if (parts.length < 3) {
+            IO.println("Usage: UPSERT <key> <value>");
+            return;
+        }
+        int key = Integer.parseInt(parts[1]);
+        String value = parts[2];
+        boolean updated = table.upsert(key, value);
+        IO.println((updated ? "OK: Updated" : "OK: Inserted") + " key '" + key + "' with value '" + value + "'");
     }
 
     private static void handleGet(Table table, String[] parts) throws IOException {
@@ -167,6 +179,7 @@ public class GuckiDBCli {
                 INSERT  <key> <value>       Insert a row
                 GET <key>                   Fetch a row by integer key
                 UPDATE <key> <value>        Update an existing row
+                UPSERT <key> <value>        Insert a row, or overwrite if key exists
                 DELETE <key>                Delete a row by key
                 SCAN <startKey> <endKey>    Range scan (inclusive)
                 STATS                       Show page counts, live/tombstoned rows, WAL size and pool metrics

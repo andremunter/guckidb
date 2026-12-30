@@ -195,4 +195,37 @@ public class TableTest {
             assertEquals("row-199-" + payload, reopenedTable.get(199));
         }
     }
+
+    @Test
+    void insertRejectsDuplicatesWhileUpsertOverwritesAndReinsertsDeleted(@TempDir Path tempDir) throws IOException {
+        try (Table table = Table.openOrCreate(tempDir, 10)) {
+            table.insert(1, "first");
+            table.flush();
+
+            long walBefore = table.stats().walBytes();
+            assertThrows(IllegalArgumentException.class, () -> table.insert(1, "duplicate"));
+            assertEquals("first", table.get(1));
+            assertEquals(walBefore, table.stats().walBytes());
+
+            // UPSERT inserts when missing and overwrites when live
+            assertFalse(table.upsert(2, "created-by-upsert"));
+            assertTrue(table.upsert(1, "overwritten-by-upsert"));
+            assertEquals("overwritten-by-upsert", table.get(1));
+            assertEquals("created-by-upsert", table.get(2));
+
+            // re-inserting deleted key should succeed without duping the index entry
+            assertTrue(table.delete(1));
+            assertNull(table.get(1));
+            table.insert(1, "reinserted");
+            assertEquals("reinserted", table.get(1));
+            assertEquals(List.of("reinserted", "created-by-upsert"), table.rangeScan(1, 2));
+        }
+
+        // reopen and verify
+        try (Table reopenedTable = Table.openOrCreate(tempDir, 10)) {
+            assertEquals("reinserted", reopenedTable.get(1));
+            assertEquals("created-by-upsert", reopenedTable.get(2));
+            assertEquals(List.of("reinserted", "created-by-upsert"), reopenedTable.rangeScan(1, 2));
+        }
+    }
 }

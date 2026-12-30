@@ -7,7 +7,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -51,8 +50,22 @@ public class Table implements AutoCloseable {
     }
 
     public void insert(int key, String value) throws IOException {
+        if (get(key) != null) {
+            throw new IllegalArgumentException("Key already exists: " + key);
+        }
         wal.logInsert(key, value);
-        applyInsert(key, value);
+        applyInsertOrReplace(key, value);
+    }
+
+    public boolean upsert(int key, String value) throws IOException {
+        boolean exists = get(key) != null;
+        if (exists) {
+            wal.logUpdate(key, value);
+        } else {
+            wal.logInsert(key, value);
+        }
+        applyInsertOrReplace(key, value);
+        return exists;
     }
 
     public boolean delete(int key) throws IOException {
@@ -223,10 +236,19 @@ public class Table implements AutoCloseable {
         }
     }
 
-    private void applyInsert(int key, String value) throws IOException {
-        // guard against dupe keys if partial flush happened before a crash
-        if (treeIndex.search(key) != null) {
-            applyUpdate(key, value);
+    private void applyInsertOrReplace(int key, String value) throws IOException {
+        BTreeIndex.RecordId existingRid = treeIndex.search(key);
+        if (existingRid != null) {
+            Page existingRawPage = dataBpm.fetchPage(existingRid.pageId());
+            SlottedPage existingPage = new SlottedPage(existingRawPage);
+            boolean wasDeleted = existingPage.isDeleted(existingRid.slotId());
+            if (!wasDeleted) {
+                existingPage.delete(existingRid.slotId());
+            }
+            dataBpm.unpinPage(existingRid.pageId(), !wasDeleted);
+
+            BTreeIndex.RecordId newRid = appendRow(value);
+            treeIndex.update(key, newRid.pageId(), newRid.slotId());
             return;
         }
 
@@ -276,7 +298,7 @@ public class Table implements AutoCloseable {
 
         for (WriteAheadLog.LogRecord record : records) {
             switch (record.opType()) {
-                case INSERT -> applyInsert(record.key(), record.value());
+                case INSERT -> applyInsertOrReplace(record.key(), record.value());
                 case UPDATE -> applyUpdate(record.key(), record.value());
                 case DELETE -> applyDelete(record.key());
             }
