@@ -12,6 +12,7 @@ import java.util.List;
 
 public class BTreeIndex {
     public record RecordId(int pageId, int slotId) {}
+    public record Entry(int key, RecordId recordId) {};
 
     private final BufferPoolManager bpm;
     private int rootPageId;
@@ -224,6 +225,45 @@ public class BTreeIndex {
             bpm.unpinPage(currentPageId, false);
             currentPageId = childPageId;
         }
+    }
+
+    /** Returns all (key, recordId) entries in sorted order across entire tree */
+    public List<Entry> scanAllEntries() throws IOException {
+        List<Entry> results = new ArrayList<>();
+        int currentPageId = rootPageId;
+
+        // descend left leaf
+        while (true) {
+            Page page = bpm.fetchPage(currentPageId);
+            int pageType = page.getBuffer().getInt(0);
+
+            if (pageType == BTreeLeafPage.PAGE_TYPE_LEAF) {
+                bpm.unpinPage(currentPageId, false);
+                break;
+            }
+
+            BTreeInternalPage internal = new BTreeInternalPage(page, false, internalMaxKeys);
+            int firstChild = internal.getFirstChild();
+            bpm.unpinPage(currentPageId, false);
+            currentPageId = firstChild;
+        }
+
+        while (currentPageId != BTreeLeafPage.NO_NEXT_PAGE) {
+            Page page = bpm.fetchPage(currentPageId);
+            BTreeLeafPage leaf = new BTreeLeafPage(page, false, leafMaxKeys);
+            int count = leaf.getKeyCount();
+
+            for (int i = 0; i < count; i++) {
+                results.add(new Entry(
+                        leaf.getKey(i),
+                        new RecordId(leaf.getDataPageId(i), leaf.getSlotId(i)))
+                );
+            }
+            int nextLeafId = leaf.getNextLeafPageId();
+            bpm.unpinPage(currentPageId, false);
+            currentPageId = nextLeafId;
+        }
+        return results;
     }
 
     private void splitLeafAndInsert(BTreeLeafPage leftLeaf, int newKey, int newDataPageId, int newSlotId, Deque<Integer> parentPath) throws IOException {

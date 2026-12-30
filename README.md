@@ -10,28 +10,30 @@ The storage engine, B+ Tree index, crash-safe table layer, and interactive CLI a
 - **Page Abstraction (`Page`)**: `ByteBuffer`-backed 4KB raw page wrapper shared across data and index pages.
 - **Slotted-Page Layout (`SlottedPage`)**: Wraps a raw `Page` to store variable-length records within 4KB pages, supporting tombstone deletions and in-page compaction while keeping slot IDs stable.
 - **Metadata Page (`MetaPage`)**: Persists index header metadata on page 0 (`MAGIC` = `"GUCK"`, schema version, `rootPageId`, and `nextPageId`) so the B+ Tree can reopen cleanly across restarts.
-- **Buffer Pool (`BufferPoolManager`)**: Caches a fixed number of raw `Page` frames in memory with pin counting, dirty-page tracking, LRU eviction, and explicit page/pool flushing.
-- **Write-Ahead Log (`WriteAheadLog`)**: Append-only binary log (`wal.log`) recording `INSERT`, `UPDATE`, and `DELETE` mutations with `force(true)` and trailing 4-byte `CRC32C` checksums. On recovery, `readAll()` stops cleanly at truncated, corrupted, or unknown-opcode trailing records.
+- **Buffer Pool (`BufferPoolManager`)**: Caches a fixed number of raw `Page` frames in memory with pin counting, dirty-page tracking, LRU eviction, explicit page/pool flushing, and runtime metrics (`hits`, `misses`, `evictions`, `cachedPages`, and `poolSize`) exposed via `getStats()`.
+- **Write-Ahead Log (`WriteAheadLog`)**: Append-only binary log (`wal.log`) recording `INSERT`, `UPDATE`, and `DELETE` mutations with `force(true)` and trailing 4-byte `CRC32C` checksums. Exposes `size()` for reporting log size, and `readAll()` stops cleanly at truncated, corrupted, or unknown-opcode trailing records during recovery.
 
 ### Indexing (`index`)
 - **B+ Tree Leaf Pages (`BTreeLeafPage`)**: Stores sorted 12-byte `(key, dataPageId, slotId)` entries (up to 340 per 4KB page) with binary search, in-place `RecordId` updates, and `nextLeafPageId` sibling links for range scans.
 - **B+ Tree Internal Pages (`BTreeInternalPage`)**: Stores sorted 8-byte `(separatorKey, rightChildPageId)` routing entries with binary-search child lookup.
-- **B+ Tree Index (`BTreeIndex`)**: Supports `openOrCreate` (via `MetaPage`), `search(key)`, inclusive `rangeScan(startKey, endKey)` across linked leaf pages, `insert(key, dataPageId, slotId)` with leaf splits and cascading multi-level internal splits, and `update(key, newDataPageId, newSlotId)`. Configurable `maxKeys` constructors are included for testing multi-level splits.
+- **B+ Tree Index (`BTreeIndex`)**: Supports `openOrCreate` (via `MetaPage`), `search(key)`, inclusive `rangeScan(startKey, endKey)`, `scanAllEntries()` across linked leaf pages, `insert(key, dataPageId, slotId)` with leaf splits and cascading multi-level internal splits, and `update(key, newDataPageId, newSlotId)`. Configurable `maxKeys` constructors are included for testing multi-level splits.
 
 ### Table Layer (`table`)
 - **Table (`Table`)**: Ties together `data.db` (`SlottedPage`), `index.db` (`BTreeIndex`), and `wal.log` (`WriteAheadLog`) with automatic WAL replay and checkpointing on open.
-  - Supports `insert`, `get`, `update`, `delete`, `rangeScan`, and `flush`.
-  - Updates tombstone the old slot and append the new version before updating the index's `RecordId`; deletes tombstone the slot in `SlottedPage` (leaving the key entry in the index).
+  - Supports `insert`, `get`, `update`, `delete`, `rangeScan`, `stats`, `compact`, and `flush`.
+  - Updates tombstone the old slot and append the new version before updating the index's `RecordId`; deletes tombstone the slot in `SlottedPage`.
+  - `stats()` reports data/index page counts, live vs. tombstoned slots, WAL byte size, and buffer pool metrics.
+  - `compact()` rebuilds fresh, tombstone-free `data.db` and `index.db` files (also purging deleted keys from the index), swaps them in atomically, reopens storage, and clears `wal.log`.
   - Re-inserting an existing key falls back to `update` so WAL replay remains idempotent after partial flushes.
 
 ### CLI (`cli`)
 - **Interactive REPL (`GuckiDBCli`)**: Built with Java 25 `IO.readln`/`IO.println` on top of `Table`, persisting data to `gucki-db-data` (or a custom directory passed as the first CLI argument).
-  - Supported commands: `INSERT <key> <value>`, `GET <key>`, `UPDATE <key> <value>`, `DELETE <key>`, `SCAN <startKey> <endKey>`, `FLUSH`, `HELP`, and `EXIT`.
+  - Supported commands: `INSERT <key> <value>`, `GET <key>`, `UPDATE <key> <value>`, `DELETE <key>`, `SCAN <startKey> <endKey>`, `STATS`, `COMPACT`, `FLUSH`, `HELP`, and `EXIT`.
 
 ## Project Structure
 - `storage` — Disk manager, raw page abstraction, slotted-page layout, metadata page, buffer pool manager, and CRC32C write-ahead log
 - `index` — Disk-backed B+ Tree index (`BTreeIndex`, `BTreeLeafPage`, `BTreeInternalPage`)
-- `table` — Unified `Table` API coordinating data pages, index pages, CRUD operations, and WAL crash recovery
+- `table` — Unified `Table` API coordinating data pages, index pages, CRUD operations, stats, compaction, and WAL crash recovery
 - `cli` — Interactive command-line REPL (`GuckiDBCli`)
 - `execution` — *(Planned)* Query execution operators
 - `parser` — *(Planned)* SQL lexer, parser, and planner
@@ -45,7 +47,7 @@ The storage engine, B+ Tree index, crash-safe table layer, and interactive CLI a
 - [x] Multi-page `Table` layer with `INSERT`, `GET`, `UPDATE`, `DELETE`, and `SCAN`
 - [x] Write-Ahead Log (`wal.log`) with `CRC32C` checksums and crash recovery (`WriteAheadLog`)
 - [x] Interactive CLI/REPL (`GuckiDBCli`)
-- [ ] Engine metrics (`STATS`) and table-level compaction (`COMPACT`) for tombstone reclamation
+- [x] Engine metrics (`STATS`) and table-level compaction (`COMPACT`) for tombstone reclamation
 - [ ] Strict `INSERT` duplicate rejection vs. explicit `UPSERT`
 - [ ] Transactions (`BEGIN` / `COMMIT` / `ROLLBACK`)
 - [ ] Schemas and binary tuple serialization

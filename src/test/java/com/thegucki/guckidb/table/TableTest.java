@@ -138,4 +138,61 @@ public class TableTest {
         }
 
     }
+
+    @Test
+    void compactReclaimsTombstonesAndShrinksDataPages(@TempDir Path tempDir) throws IOException {
+        String payload = "x".repeat(200);
+
+        try (Table table = Table.openOrCreate(tempDir, 10)) {
+            // inserting 200 rows (~200 bytes ea) to spull across multiple pages
+            for (int key = 0; key < 200; key++) {
+                table.insert(key, "row-" + key + "-" + payload);
+            }
+
+            // delete 180 rows, and update 5 of the remaining 20, (creating 185 tombstones)
+            for (int key = 0; key < 180; key++) {
+                assertTrue(table.delete(key));
+            }
+            for(int key = 180; key < 185; key++) {
+                assertTrue(table.update(key, "updated-" + key));
+            }
+
+            table.flush();
+            Table.TableStats beforeCompact = table.stats();
+            assertEquals(20, beforeCompact.liveRows());
+            assertEquals(185, beforeCompact.tombstonedSlots());
+            assertTrue(beforeCompact.dataPages() > 1);
+
+            Table.CompactResult compResult = table.compact();
+            assertEquals(20, compResult.liveRows());
+            assertEquals(185, compResult.reclaimedTombstones());
+            assertTrue(compResult.newDataPages() < compResult.oldDataPages());
+
+            Table.TableStats afterCompact = table.stats();
+            assertEquals(20, afterCompact.liveRows());
+            assertEquals(0, afterCompact.tombstonedSlots());
+            assertEquals(0, afterCompact.walBytes());
+            assertEquals(compResult.newDataPages(), afterCompact.dataPages());
+
+            // verify live data and deleted keys immediately after compact
+            assertNull(table.get(0));
+            for (int key = 180; key < 185; key++) {
+                assertEquals("updated-" + key, table.get(key));
+            }
+            for (int key = 185; key < 200; key++) {
+                assertEquals("row-" + key + "-" + payload, table.get(key));
+            }
+            assertEquals(20, table.rangeScan(0, 199).size());
+        }
+
+        // reopen and verify compacted files persisted
+        try (Table reopenedTable = Table.openOrCreate(tempDir, 10)) {
+            Table.TableStats stats = reopenedTable.stats();
+            assertEquals(20, stats.liveRows());
+            assertEquals(0, stats.tombstonedSlots());
+            assertNull(reopenedTable.get(179));
+            assertEquals("updated-180", reopenedTable.get(180));
+            assertEquals("row-199-" + payload, reopenedTable.get(199));
+        }
+    }
 }

@@ -163,6 +163,8 @@ public class WriteAheadLog implements AutoCloseable {
         return totalRead;
     }
 
+    public long size() throws IOException { return channel.size(); }
+
     @Override
     public void close() throws IOException {
         channel.close();

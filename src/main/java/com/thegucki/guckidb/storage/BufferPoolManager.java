@@ -4,6 +4,11 @@ import java.io.IOException;
 import java.util.*;
 
 public class BufferPoolManager {
+    public record Stats(long hits, long misses, long evictions, int cachedPages, int poolSize) {}
+    private long hits = 0;
+    private long misses = 0;
+    private long evictions = 0;
+
     private final DiskManager diskManager;
 
     private final Frame[] frames;
@@ -27,12 +32,15 @@ public class BufferPoolManager {
     public Page fetchPage(int pageId) throws IOException {
         // cache hit: already in memory
         if (pageTable.containsKey(pageId)) {
+            hits++; // increment hits Stat
             int frameId = pageTable.get(pageId);
             Frame frame = frames[frameId];
             frame.pinCount++;
             replacer.remove((Integer) frameId); // Remove from eviction candidates while pinned
             return frame.page;
         }
+
+        misses++; // increment missed Stats
 
         // cache miss: need a free or evictable frame
         Integer frameId = findAvailableFrame();
@@ -47,6 +55,7 @@ public class BufferPoolManager {
                 diskManager.writePage(frame.page);
             }
             pageTable.remove(frame.page.getPageId());
+            evictions++;
         }
 
         // load requested page from disk into the frame
@@ -74,6 +83,7 @@ public class BufferPoolManager {
                 diskManager.writePage(frame.page);
             }
             pageTable.remove(frame.page.getPageId());
+            evictions++;
         }
 
         Page newPage = new Page(pageId);
@@ -134,6 +144,8 @@ public class BufferPoolManager {
             flushPage(pageId);
         }
     }
+
+    public Stats getStats() { return new Stats(hits, misses, evictions, pageTable.size(), frames.length); }
 
     private Integer findAvailableFrame() {
         if (!freeFrames.isEmpty()) {

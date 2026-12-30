@@ -54,6 +54,8 @@ public class GuckiDBCli {
                 case "UPDATE"   -> handleUpdate(table, parts);
                 case "DELETE"   -> handleDelete(table, parts);
                 case "SCAN"     -> handleScan(table, parts);
+                case "STATS"    -> handleStats(table);
+                case "COMPACT"  -> handleCompact(table);
                 case "FLUSH"    -> {
                     table.flush();
                     IO.println("OK (flushed and wal cleared)");
@@ -129,6 +131,36 @@ public class GuckiDBCli {
         rows.forEach(IO::println);
     }
 
+    private static void handleStats(Table table) throws IOException {
+        Table.TableStats s = table.stats();
+        IO.println("=== GuckiDB Stats ===");
+        IO.println("Data pages:         " + s.dataPages());
+        IO.println("Index pages:        " + s.indexPages());
+        IO.println("Live rows:          " + s.liveRows());
+        IO.println("Tombstoned slots:   " + s.tombstonedSlots());
+        IO.println("WAL size:           " + s.walBytes() + " bytes");
+        IO.println(String.format(
+                "Data pool:           hits=%d, misses=%d, evictions=%d (%d/%d)",
+                s.dataPool().hits(), s.dataPool().misses(), s.dataPool().evictions(),
+                s.dataPool().cachedPages(), s.dataPool().poolSize()
+        ));
+        IO.println(String.format(
+                "Index pool:          hits=%d, misses=%d, evictions=%d (%d/%d)",
+                s.indexPool().hits(), s.indexPool().misses(), s.indexPool().evictions(),
+                s.indexPool().cachedPages(), s.indexPool().poolSize()
+        ));
+
+    }
+
+    private static void handleCompact(Table table) throws IOException {
+        Table.CompactResult r = table.compact();
+        IO.println("OK (compacted)");
+        IO.println("Live rows kept:         " + r.liveRows());
+        IO.println("Tombstones reclaimed:   " + r.reclaimedTombstones());
+        IO.println("Data pages:             " + r.oldDataPages() + " -> " + r.newDataPages());
+        IO.println("Index pages:            " + r.oldIndexPages() + " -> " + r.newIndexPages());
+    }
+
     private static void printHelp() {
         IO.println("""
                 Commands:
@@ -137,6 +169,8 @@ public class GuckiDBCli {
                 UPDATE <key> <value>        Update an existing row
                 DELETE <key>                Delete a row by key
                 SCAN <startKey> <endKey>    Range scan (inclusive)
+                STATS                       Show page counts, live/tombstoned rows, WAL size and pool metrics
+                COMPACT                     Rebuild data/index files to reclaim tombstones and shrink pages
                 FLUSH                       Flush pages to disk and clear WriteAheadLog
                 HELP                        Print this message :) (in case you didnt know you already did that)
                 EXIT                        Flush, close and exit""");
