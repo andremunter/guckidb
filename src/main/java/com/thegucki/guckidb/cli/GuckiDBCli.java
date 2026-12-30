@@ -1,0 +1,144 @@
+package com.thegucki.guckidb.cli;
+
+import com.thegucki.guckidb.table.Table;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Locale;
+
+public class GuckiDBCli {
+    private static final int DEFAULT_POOL_SIZE = 16;
+    private static final Path DEFAULT_DATA_DIR = Path.of("gucki-db-data");
+
+    static void main(String[] args) {
+        Path dataDir = args.length > 0 ? Path.of(args[0]) : DEFAULT_DATA_DIR;
+
+        try {
+            Files.createDirectories(dataDir);
+        } catch (IOException e) {
+            System.err.printf("Failed to create data directory '%s': %s", dataDir, e.getMessage());
+            return;
+        }
+
+        try (Table table = Table.openOrCreate(dataDir, DEFAULT_POOL_SIZE)) {
+
+            IO.println("===== GuckiDB ready. Data dir: " + dataDir.toAbsolutePath());
+            IO.println("Type HELP for commands, EXIT to quit");
+
+
+            while (true) {
+                String input = IO.readln("guckidb> ");
+                if (input == null) break;
+                if (input.isBlank()) continue;
+                if (!handleCommand(table, input)) break;
+            }
+
+        } catch (IOException e) {
+            System.err.printf("Database error: %s", e.getMessage());
+        }
+
+        IO.println("HEJDÅ");
+    }
+
+    private static boolean handleCommand(Table table, String line) {
+        String trimmed = line.trim();
+        String[] parts = trimmed.split("\\s+", 3);
+        String cmd = parts[0].toUpperCase(Locale.ROOT);
+
+        try {
+            switch (cmd) {
+                case "INSERT"   -> handleInsert(table, parts);
+                case "GET"      -> handleGet(table, parts);
+                case "UPDATE"   -> handleUpdate(table, parts);
+                case "DELETE"   -> handleDelete(table, parts);
+                case "SCAN"     -> handleScan(table, parts);
+                case "FLUSH"    -> {
+                    table.flush();
+                    IO.println("OK (flushed and wal cleared)");
+                }
+                case "HELP"     -> printHelp();
+                case "EXIT"     -> { return false; }
+                default         -> IO.println(String.format("Unknown command: %s (type HELP for commands)", cmd));
+            }
+        } catch (NumberFormatException e) {
+            IO.println("ERROR: Key must be an integer");
+        } catch (IllegalArgumentException | IOException e) {
+            IO.println("ERROR: " + e.getMessage());
+        }
+
+        return true;
+    }
+
+    private static void handleInsert(Table table, String[] parts) throws IOException {
+        if (parts.length < 3) {
+            IO.println("Usage: INSERT <key> <value>");
+            return;
+        }
+        int key = Integer.parseInt(parts[1]);
+        String value = parts[2];
+        table.insert(key, value);
+        IO.println("OK! Inserted key '" + key + "' with value '" + value + "'");
+    }
+
+    private static void handleGet(Table table, String[] parts) throws IOException {
+        if (parts.length != 2) {
+            IO.println("Usage: GET <key>");
+            return;
+        }
+        int key = Integer.parseInt(parts[1]);
+        String value = table.get(key);
+        IO.println(value != null ? value : "(not found)");
+    }
+
+    private static void handleUpdate(Table table, String[] parts) throws IOException {
+        if (parts.length < 3) {
+            IO.println("Usage: UPDATE <key> <newValue>");
+            return;
+        }
+        int key = Integer.parseInt(parts[1]);
+        String newValue = parts[2];
+        IO.println(table.update(key, newValue)
+                ? "OK: Key = " + key + ", UPDATE value = " + newValue
+                : "(not found)");
+    }
+
+    private static void handleDelete(Table table, String[] parts) throws IOException {
+        if (parts.length != 2) {
+            IO.println("Usage: DELETE <key>");
+            return;
+        }
+        int key = Integer.parseInt(parts[1]);
+        IO.println(table.delete(key) ? "OK: DELETE key = " + key : "(not found)");
+    }
+
+    private static void handleScan(Table table, String[] parts) throws IOException {
+        if (parts.length != 3) {
+            IO.println("Usage: SCAN <startKey> <endKey>");
+            return;
+        }
+        int startKey = Integer.parseInt(parts[1]);
+        int endKey = Integer.parseInt(parts[2]);
+        List<String> rows = table.rangeScan(startKey, endKey);
+        if (rows.isEmpty()) {
+            IO.println("(empty)");
+            return;
+        }
+        IO.println("=== FOUND: ===");
+        rows.forEach(IO::println);
+    }
+
+    private static void printHelp() {
+        IO.println("""
+                Commands:
+                INSERT  <key> <value>       Insert a row
+                GET <key>                   Fetch a row by integer key
+                UPDATE <key> <value>        Update an existing row
+                DELETE <key>                Delete a row by key
+                SCAN <startKey> <endKey>    Range scan (inclusive)
+                FLUSH                       Flush pages to disk and clear WriteAheadLog
+                HELP                        Print this message :) (in case you didnt know you already did that)
+                EXIT                        Flush, close and exit""");
+    }
+}
