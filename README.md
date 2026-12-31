@@ -3,7 +3,7 @@
 A custom relational database engine built from scratch in Java to explore database internals from first principles.
 
 ## Current Status
-The storage engine, B+ Tree index, crash-safe transactional table layer, and interactive CLI are implemented and tested:
+The storage engine, B+ Tree index, crash-safe transactional table layer, interactive CLI, and standalone schema/tuple serialization layer are implemented and tested:
 
 ### Storage (`storage`)
 - **Disk I/O (`DiskManager`)**: Reads and writes fixed 4KB binary pages using `java.nio.channels.FileChannel` with `force(true)` on writes.
@@ -17,6 +17,12 @@ The storage engine, B+ Tree index, crash-safe transactional table layer, and int
 - **B+ Tree Leaf Pages (`BTreeLeafPage`)**: Stores sorted 12-byte `(key, dataPageId, slotId)` entries (up to 340 per 4KB page) with binary search, in-place `RecordId` updates, and `nextLeafPageId` sibling links for range scans.
 - **B+ Tree Internal Pages (`BTreeInternalPage`)**: Stores sorted 8-byte `(separatorKey, rightChildPageId)` routing entries with binary-search child lookup.
 - **B+ Tree Index (`BTreeIndex`)**: Supports `openOrCreate` (via `MetaPage`), `search(key)`, inclusive `rangeScan(startKey, endKey)`, `scanAllEntries()` across linked leaf pages, `insert(key, dataPageId, slotId)` with leaf splits and cascading multi-level internal splits, and `update(key, newDataPageId, newSlotId)`. Configurable `maxKeys` constructors are included for testing multi-level splits.
+
+### Schema & Serialization (`schema`)
+- **Data Types & Columns (`DataType`, `Column`)**: Defines supported column types (`INT`, `LONG`, `BOOL`, `STRING`) and validated `(name, type)` column definitions.
+- **Schema (`Schema`)**: Holds an immutable, non-empty list of columns with duplicate rejection and case-insensitive `getColumnIndex(name)` lookup.
+- **Tuple (`Tuple`)**: Immutable-style row container wrapping column values with null checks (`isNull`) and typed getters (`getInt`, `getLong`, `getBool`, `getString`).
+- **Binary Serializer (`TupleSerializer`)**: Encodes and decodes `Tuple` instances against a `Schema` using a bit-packed null bitmap (`ceil(columnCount / 8)` bytes) followed by non-null values in schema order, with arity and runtime type validation. *(Ready to be wired into `SlottedPage` and `Table`.)*
 
 ### Table Layer (`table`)
 - **Table (`Table`)**: Ties together `data.db` (`SlottedPage`), `index.db` (`BTreeIndex`), and `wal.log` (`WriteAheadLog`) with automatic WAL replay and checkpointing on open.
@@ -38,6 +44,7 @@ The storage engine, B+ Tree index, crash-safe transactional table layer, and int
 ## Project Structure
 - `storage` — Disk manager, raw page abstraction, slotted-page layout, metadata page, buffer pool manager, and CRC32C write-ahead log
 - `index` — Disk-backed B+ Tree index (`BTreeIndex`, `BTreeLeafPage`, `BTreeInternalPage`)
+- `schema` — Column types, table schemas, row tuples, and null-bitmap binary serialization (`DataType`, `Column`, `Schema`, `Tuple`, `TupleSerializer`)
 - `table` — Unified `Table` API coordinating data pages, index pages, CRUD operations, transactions, stats, compaction, and WAL crash recovery
 - `cli` — Interactive command-line REPL (`GuckiDBCli`)
 - `execution` — *(Planned)* Query execution operators
@@ -55,7 +62,8 @@ The storage engine, B+ Tree index, crash-safe transactional table layer, and int
 - [x] Engine metrics (`STATS`) and table-level compaction (`COMPACT`) for tombstone reclamation
 - [x] Strict `INSERT` duplicate rejection vs. explicit `UPSERT`
 - [x] Transactions (`BEGIN` / `COMMIT` / `ROLLBACK`)
-- [ ] Schemas and binary tuple serialization
+- [x] Schemas and binary tuple serialization (`schema`)
+- [ ] Integrate `TupleSerializer` into `SlottedPage` and `Table` (replacing `int -> String`)
 - [ ] Volcano-style execution engine (Scan, Filter, Project, Join)
 - [ ] SQL lexer, parser, and planner
 
