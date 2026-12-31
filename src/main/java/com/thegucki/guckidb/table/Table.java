@@ -7,8 +7,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.*;
 
 public class Table implements AutoCloseable {
     public record TableStats(
@@ -22,6 +21,14 @@ public class Table implements AutoCloseable {
             int oldDataPages, int newDataPages,
             int oldIndexPages, int newIndexPages
     ) {}
+    public record PendingOp(WriteAheadLog.OpType opType, int key, String value) {}
+
+    private boolean inTransaction = false;
+    private int activeTxId = -1;
+    private int nextTxId = 1;
+    private final List<PendingOp> pendingOps = new ArrayList<>();
+    // uncommited overlay. key -> new value (null means deleted in this tx)
+    private final Map<Integer, String> pendingOverlay = new HashMap<>();
 
     private final Path dir;
     private final int poolSize;
@@ -53,32 +60,119 @@ public class Table implements AutoCloseable {
         if (get(key) != null) {
             throw new IllegalArgumentException("Key already exists: " + key);
         }
-        wal.logInsert(key, value);
+        if (inTransaction) {
+            wal.logInsert(activeTxId, key, value);
+            pendingOps.add(new PendingOp(WriteAheadLog.OpType.INSERT, key, value));
+            pendingOverlay.put(key, value);
+            return;
+        }
+        int txId = nextTxId++;
+        wal.logBegin(txId);
+        wal.logInsert(txId, key, value);
+        wal.logCommit(txId);
         applyInsertOrReplace(key, value);
     }
 
     public boolean upsert(int key, String value) throws IOException {
         boolean exists = get(key) != null;
-        if (exists) {
-            wal.logUpdate(key, value);
-        } else {
-            wal.logInsert(key, value);
+        if (inTransaction) {
+            WriteAheadLog.OpType op = exists ? WriteAheadLog.OpType.UPDATE : WriteAheadLog.OpType.INSERT;
+            if (exists) {
+                wal.logUpdate(activeTxId, key, value);
+            } else {
+                wal.logInsert(activeTxId, key, value);
+            }
+            pendingOps.add(new PendingOp(op, key, value));
+            pendingOverlay.put(key, value);
+            return exists;
         }
+        int txId = nextTxId++;
+        wal.logBegin(txId);
+
+        if (exists) {
+            wal.logUpdate(txId, key, value);
+        } else {
+            wal.logInsert(txId, key, value);
+        }
+        wal.logCommit(txId);
         applyInsertOrReplace(key, value);
         return exists;
     }
 
     public boolean delete(int key) throws IOException {
-        wal.logDelete(key);
+        if (get(key) == null) return false;
+
+        if (inTransaction) {
+            wal.logDelete(activeTxId, key);
+            pendingOps.add(new PendingOp(WriteAheadLog.OpType.DELETE, key, null));
+            pendingOverlay.put(key, null);
+            return true;
+        }
+
+        int txId = nextTxId++;
+        wal.logBegin(txId);
+        wal.logDelete(txId, key);
+        wal.logCommit(txId);
         return applyDelete(key);
     }
 
     public boolean update(int key, String newValue) throws IOException {
-        wal.logUpdate(key, newValue);
+        if (get(key) == null) return false;
+
+        if (inTransaction) {
+            wal.logUpdate(activeTxId, key, newValue);
+            pendingOps.add(new PendingOp(WriteAheadLog.OpType.UPDATE, key, newValue));
+            pendingOverlay.put(key, newValue);
+            return true;
+        }
+        int txId = nextTxId++;
+        wal.logBegin(txId);
+        wal.logUpdate(txId, key, newValue);
+        wal.logCommit(txId);
         return applyUpdate(key, newValue);
     }
 
+    public void begin() throws IOException {
+        if (inTransaction) {
+            throw new IllegalStateException("Transaction already active");
+        }
+        activeTxId = nextTxId++;
+        inTransaction = true;
+        pendingOps.clear();
+        pendingOverlay.clear();
+        wal.logBegin(activeTxId);
+    }
+
+    public void commit() throws IOException {
+        if (!inTransaction) {
+            throw new IllegalStateException("No active transaction to commit");
+        }
+        wal.logCommit(activeTxId);
+
+        for (PendingOp op : pendingOps) {
+            switch (op.opType()) {
+                case INSERT -> applyInsertOrReplace(op.key(), op.value());
+                case UPDATE -> applyUpdate(op.key(), op.value());
+                case DELETE -> applyDelete(op.key());
+                default -> {}
+            }
+        }
+
+        clearTransactionState();
+    }
+
+    public void rollback() throws IOException {
+        if (!inTransaction) {
+            throw new IllegalStateException("No active transaction to rollback");
+        }
+        wal.logRollback(activeTxId);
+        clearTransactionState();
+    }
+
     public String get(int key) throws IOException {
+        if (inTransaction && pendingOverlay.containsKey(key)) {
+            return pendingOverlay.get(key);
+        }
         BTreeIndex.RecordId rid = treeIndex.search(key);
         if (rid == null) return null;
 
@@ -104,6 +198,9 @@ public class Table implements AutoCloseable {
     }
 
     public void flush() throws IOException {
+        if (inTransaction) {
+            throw new IllegalStateException("Cannot flush while a transaction is active");
+        }
         dataBpm.flushAllPages();
         indexBpm.flushAllPages();
         wal.clear();
@@ -134,6 +231,9 @@ public class Table implements AutoCloseable {
     }
 
     public CompactResult compact() throws IOException {
+        if (inTransaction) {
+            throw new IllegalStateException("Cannot compact while a transaction is active");
+        }
         flush(); // make sure disk page counts and files reflect current state before rebuilding
 
         TableStats before = stats();
@@ -216,6 +316,15 @@ public class Table implements AutoCloseable {
         );
     }
 
+    public boolean isInTransaction() { return inTransaction; }
+
+    private void clearTransactionState() {
+        inTransaction = false;
+        activeTxId = -1;
+        pendingOps.clear();
+        pendingOverlay.clear();
+    }
+
     private void openStorage() throws IOException {
         this.dataDisk = new DiskManager(dir.resolve("data.db"));
         this.indexDisk = new DiskManager(dir.resolve("index.db"));
@@ -296,11 +405,22 @@ public class Table implements AutoCloseable {
         List<WriteAheadLog.LogRecord> records = wal.readAll();
         if (records.isEmpty()) return;
 
+        Set<Integer> committedTxIds = new HashSet<>();
+        int maxTxId = 0;
+
         for (WriteAheadLog.LogRecord record : records) {
+            if (record.txId() > maxTxId) maxTxId = record.txId();
+            if (record.opType() == WriteAheadLog.OpType.COMMIT) committedTxIds.add(record.txId());
+        }
+        this.nextTxId = maxTxId + 1;
+
+        for (WriteAheadLog.LogRecord record : records) {
+            if (!committedTxIds.contains(record.txId())) continue;
             switch (record.opType()) {
                 case INSERT -> applyInsertOrReplace(record.key(), record.value());
                 case UPDATE -> applyUpdate(record.key(), record.value());
                 case DELETE -> applyDelete(record.key());
+                default     -> {}
             }
         }
 
@@ -343,6 +463,9 @@ public class Table implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        if (inTransaction) {
+            rollback();
+        }
         flush();
         wal.close();
         indexDisk.close();

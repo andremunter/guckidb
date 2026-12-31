@@ -14,7 +14,10 @@ public class WriteAheadLog implements AutoCloseable {
     public enum OpType {
         INSERT((byte) 1),
         UPDATE((byte) 2),
-        DELETE((byte) 3);
+        DELETE((byte) 3),
+        BEGIN((byte) 4),
+        COMMIT((byte) 5),
+        ROLLBACK((byte) 6);
 
         final byte code;
 
@@ -27,14 +30,17 @@ public class WriteAheadLog implements AutoCloseable {
                 case 1 -> INSERT;
                 case 2 -> UPDATE;
                 case 3 -> DELETE;
+                case 4 -> BEGIN;
+                case 5 -> COMMIT;
+                case 6 -> ROLLBACK;
                 default -> throw new IllegalStateException("Unknown WAL opType " + code);
             };
         }
     }
 
-    public record LogRecord(OpType opType, int key, String value) {}
+    public record LogRecord(OpType opType, int txId, int key, String value) {}
 
-    private static final int HEADER_SIZE = 1 + Integer.BYTES + Integer.BYTES; // 1 + 4 + 4 IS 9 FOR ANYONE ASKING LOL
+    private static final int HEADER_SIZE = 1 + Integer.BYTES + Integer.BYTES + Integer.BYTES; // 1 + 4 + 4 + 4 IS 13 FOR ANYONE ASKING LOL BECAUSE IT USED TO BE 9 XD,
     private static final int CRC_SIZE = Integer.BYTES; // 4 bytes, heh :]
     private final FileChannel channel;
 
@@ -50,16 +56,28 @@ public class WriteAheadLog implements AutoCloseable {
         this.channel.position(this.channel.size());
     }
 
-    public void logInsert(int key, String value) throws IOException {
-        append(OpType.INSERT, key, value);
+    public void logInsert(int txId, int key, String value) throws IOException {
+        append(OpType.INSERT, txId, key, value);
     }
 
-    public void logUpdate(int key, String value) throws IOException {
-        append(OpType.UPDATE, key, value);
+    public void logUpdate(int txId, int key, String value) throws IOException {
+        append(OpType.UPDATE, txId, key, value);
     }
 
-    public void logDelete(int key) throws IOException {
-        append(OpType.DELETE, key, null);
+    public void logDelete(int txId, int key) throws IOException {
+        append(OpType.DELETE, txId, key, null);
+    }
+
+    public void logBegin(int txId) throws IOException {
+        append(OpType.BEGIN, txId, 0, null);
+    }
+
+    public void logCommit(int txId) throws IOException {
+        append(OpType.COMMIT, txId, 0, null);
+    }
+
+    public void logRollback(int txId) throws IOException {
+        append(OpType.ROLLBACK, txId, 0, null);
     }
 
     /**
@@ -87,6 +105,7 @@ public class WriteAheadLog implements AutoCloseable {
             } catch (IllegalStateException e) {
                 break; // corrupted opType byte
             }
+            int txId = header.getInt();
             int key = header.getInt();
             int valueLen = header.getInt();
 
@@ -111,11 +130,11 @@ public class WriteAheadLog implements AutoCloseable {
                 break; // checksum mismatch (corrupted / torn write)
             }
 
-            String value = (opType == OpType.DELETE)
-                    ? null
-                    : new String(valueBytes, StandardCharsets.UTF_8);
+            String value = (opType == OpType.INSERT || opType == OpType.UPDATE)
+                    ? new String(valueBytes, StandardCharsets.UTF_8)
+                    : null;
 
-            records.add(new LogRecord(opType, key, value));
+            records.add(new LogRecord(opType, txId, key, value));
             pos += HEADER_SIZE + valueLen + CRC_SIZE;
         }
 
@@ -128,12 +147,13 @@ public class WriteAheadLog implements AutoCloseable {
         channel.force(true);
     }
 
-    private void append(OpType opType, int key, String value) throws IOException {
+    private void append(OpType opType, int txId, int key, String value) throws IOException {
         byte[] valueBytes = (value == null) ? new byte[0] : value.getBytes(StandardCharsets.UTF_8);
         int payLoadAndHeaderLen = HEADER_SIZE + valueBytes.length;
         ByteBuffer buffer = ByteBuffer.allocate(payLoadAndHeaderLen + CRC_SIZE);
 
         buffer.put(opType.code);
+        buffer.putInt(txId);
         buffer.putInt(key);
         buffer.putInt(valueBytes.length);
         buffer.put(valueBytes);

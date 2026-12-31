@@ -228,4 +228,79 @@ public class TableTest {
             assertEquals(List.of("reinserted", "created-by-upsert"), reopenedTable.rangeScan(1, 2));
         }
     }
+
+    @Test
+    void transactionCommitPersistsAndRollbackDiscards(@TempDir Path tempDir) throws IOException {
+        try (Table table = Table.openOrCreate(tempDir, 10)) {
+            table.insert(1, "initial");
+
+            // rolled-back transaction
+            table.begin();
+            table.insert(2, "temp-row");
+            table.update(1, "temp-update");
+            assertEquals("temp-row", table.get(2));
+            assertEquals("temp-update", table.get(1));
+            table.rollback();
+
+            assertNull(table.get(2));
+            assertEquals("initial", table.get(1)); // never got updated because of rollbek :)
+
+            // committed transaction
+            table.begin();
+            table.insert(2, "committed-row");
+            table.update(1, "committed-update");
+            table.commit();
+
+            assertEquals("committed-row", table.get(2));
+            assertEquals("committed-update", table.get(1));
+        }
+
+        try (Table reopened = Table.openOrCreate(tempDir, 10)) {
+            assertEquals("committed-row", reopened.get(2));
+            assertEquals("committed-update", reopened.get(1));
+        }
+    }
+
+    @Test void crashRecoveryIgnoresUncommittedAndRolledBackTransactions(@TempDir Path tempDir) throws IOException {
+        Table table = Table.openOrCreate(tempDir, 10);
+        table.insert(1, "base");
+
+        // rolled back before a later commit
+        table.begin();
+        table.insert(2, "should-not-exist");
+        table.update(1, "rolled-back-update");
+        table.rollback();
+
+        // committed transaction
+        table.begin();
+        table.insert(3, "committed");
+        table.commit();
+
+        // uncommited transaction left open when crashing
+        table.begin();
+        table.insert(4, "uncommitted");
+        table.delete(1);
+        table.simulateCrash();
+
+        try (Table recovered = Table.openOrCreate(tempDir, 10)) {
+            assertEquals("base", recovered.get(1));
+            assertNull(recovered.get(2));
+            assertEquals("committed", recovered.get(3));
+            assertNull(recovered.get(4));
+        }
+    }
+
+    @Test
+    void invalidTransactionOperationsThrow(@TempDir Path tempDir) throws IOException {
+        try (Table table = Table.openOrCreate(tempDir, 10)) {
+            assertThrows(IllegalStateException.class, table::commit);
+            assertThrows(IllegalStateException.class, table::rollback);
+
+            table.begin();
+            assertThrows(IllegalStateException.class, table::begin);
+            assertThrows(IllegalStateException.class, table::flush);
+            assertThrows(IllegalStateException.class, table::compact);
+            table.rollback();
+        }
+    }
 }

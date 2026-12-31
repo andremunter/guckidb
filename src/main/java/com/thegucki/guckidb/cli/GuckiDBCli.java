@@ -29,7 +29,8 @@ public class GuckiDBCli {
 
 
             while (true) {
-                String input = IO.readln("guckidb> ");
+                String prompt = table.isInTransaction() ? "guckidb(tx)> " : "guckidb> ";
+                String input = IO.readln(prompt);
                 if (input == null) break;
                 if (input.isBlank()) continue;
                 if (!handleCommand(table, input)) break;
@@ -57,6 +58,18 @@ public class GuckiDBCli {
                 case "SCAN"     -> handleScan(table, parts);
                 case "STATS"    -> handleStats(table);
                 case "COMPACT"  -> handleCompact(table);
+                case "BEGIN"    -> {
+                    table.begin();
+                    IO.println("OK (transaction started)");
+                }
+                case "COMMIT"   -> {
+                    table.commit();
+                    IO.println("OK (transaction committed)");
+                }
+                case "ROLLBACK" -> {
+                    table.rollback();
+                    IO.println("OK (transaction rolled back)");
+                }
                 case "FLUSH"    -> {
                     table.flush();
                     IO.println("OK (flushed and wal cleared)");
@@ -67,7 +80,7 @@ public class GuckiDBCli {
             }
         } catch (NumberFormatException e) {
             IO.println("ERROR: Key must be an integer");
-        } catch (IllegalArgumentException | IOException e) {
+        } catch (IllegalArgumentException | IllegalStateException | IOException e) {
             IO.println("ERROR: " + e.getMessage());
         }
 
@@ -181,6 +194,9 @@ public class GuckiDBCli {
                 UPDATE <key> <value>        Update an existing row
                 UPSERT <key> <value>        Insert a row, or overwrite if key exists
                 DELETE <key>                Delete a row by key
+                BEGIN                       Start a transaction (buffer writes until COMMIT)
+                COMMIT                      Commit active transaction changes
+                ROLLBACK                    Discard all changes in the active transaction
                 SCAN <startKey> <endKey>    Range scan (inclusive)
                 STATS                       Show page counts, live/tombstoned rows, WAL size and pool metrics
                 COMPACT                     Rebuild data/index files to reclaim tombstones and shrink pages

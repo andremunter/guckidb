@@ -3,7 +3,7 @@
 A custom relational database engine built from scratch in Java to explore database internals from first principles.
 
 ## Current Status
-The storage engine, B+ Tree index, crash-safe table layer, and interactive CLI are implemented and tested:
+The storage engine, B+ Tree index, crash-safe transactional table layer, and interactive CLI are implemented and tested:
 
 ### Storage (`storage`)
 - **Disk I/O (`DiskManager`)**: Reads and writes fixed 4KB binary pages using `java.nio.channels.FileChannel` with `force(true)` on writes.
@@ -11,7 +11,7 @@ The storage engine, B+ Tree index, crash-safe table layer, and interactive CLI a
 - **Slotted-Page Layout (`SlottedPage`)**: Wraps a raw `Page` to store variable-length records within 4KB pages, supporting tombstone deletions and in-page compaction while keeping slot IDs stable.
 - **Metadata Page (`MetaPage`)**: Persists index header metadata on page 0 (`MAGIC` = `"GUCK"`, schema version, `rootPageId`, and `nextPageId`) so the B+ Tree can reopen cleanly across restarts.
 - **Buffer Pool (`BufferPoolManager`)**: Caches a fixed number of raw `Page` frames in memory with pin counting, dirty-page tracking, LRU eviction, explicit page/pool flushing, and runtime metrics (`hits`, `misses`, `evictions`, `cachedPages`, and `poolSize`) exposed via `getStats()`.
-- **Write-Ahead Log (`WriteAheadLog`)**: Append-only binary log (`wal.log`) recording `INSERT`, `UPDATE`, and `DELETE` mutations with `force(true)` and trailing 4-byte `CRC32C` checksums. Exposes `size()` for reporting log size, and `readAll()` stops cleanly at truncated, corrupted, or unknown-opcode trailing records during recovery.
+- **Write-Ahead Log (`WriteAheadLog`)**: Append-only binary log (`wal.log`) with a 13-byte header (`opType`, `txId`, `key`, `valueLen`), recording `INSERT`, `UPDATE`, `DELETE`, `BEGIN`, `COMMIT`, and `ROLLBACK` entries with `force(true)` and trailing 4-byte `CRC32C` checksums. Exposes `size()` for reporting log size, and `readAll()` stops cleanly at truncated, corrupted, or unknown-opcode trailing records during recovery.
 
 ### Indexing (`index`)
 - **B+ Tree Leaf Pages (`BTreeLeafPage`)**: Stores sorted 12-byte `(key, dataPageId, slotId)` entries (up to 340 per 4KB page) with binary search, in-place `RecordId` updates, and `nextLeafPageId` sibling links for range scans.
@@ -20,7 +20,10 @@ The storage engine, B+ Tree index, crash-safe table layer, and interactive CLI a
 
 ### Table Layer (`table`)
 - **Table (`Table`)**: Ties together `data.db` (`SlottedPage`), `index.db` (`BTreeIndex`), and `wal.log` (`WriteAheadLog`) with automatic WAL replay and checkpointing on open.
-  - Supports `insert`, `upsert`, `get`, `update`, `delete`, `rangeScan`, `stats`, `compact`, and `flush`.
+  - Supports `insert`, `upsert`, `get`, `update`, `delete`, `rangeScan`, `begin`, `commit`, `rollback`, `isInTransaction`, `stats`, `compact`, and `flush`.
+  - Redo-only transactions buffer uncommitted mutations and maintain an in-memory read-your-own-writes overlay for `get()`, applying changes to `data.db`/`index.db` only on `commit()`. Standalone writes outside an active transaction are wrapped in auto-commit `txId`s.
+  - Crash recovery (`recoverFromWal()`) advances `nextTxId` past the highest seen `txId` and replays only transactions with a matching `COMMIT` record, ignoring uncommitted and rolled-back writes.
+  - `flush()` and `compact()` throw `IllegalStateException` while a transaction is active, and `close()` automatically rolls back any uncommitted transaction before flushing.
   - Strict `insert()` rejects duplicate live keys with `IllegalArgumentException` before writing to the WAL; `upsert()` inserts missing keys or overwrites existing ones (logging `INSERT` or `UPDATE` accordingly).
   - Updates tombstone the old slot and append the new version before updating the index's `RecordId`; deletes tombstone the slot in `SlottedPage`.
   - Re-inserting a previously deleted key reuses its tombstoned index entry via `applyInsertOrReplace()`, which is also used during WAL replay so recovery remains idempotent after partial flushes.
@@ -29,12 +32,13 @@ The storage engine, B+ Tree index, crash-safe table layer, and interactive CLI a
 
 ### CLI (`cli`)
 - **Interactive REPL (`GuckiDBCli`)**: Built with Java 25 `IO.readln`/`IO.println` on top of `Table`, persisting data to `gucki-db-data` (or a custom directory passed as the first CLI argument).
-  - Supported commands: `INSERT <key> <value>`, `GET <key>`, `UPDATE <key> <value>`, `UPSERT <key> <value>`, `DELETE <key>`, `SCAN <startKey> <endKey>`, `STATS`, `COMPACT`, `FLUSH`, `HELP`, and `EXIT`.
+  - Dynamically switches the prompt to `guckidb(tx)> ` while a transaction is active.
+  - Supported commands: `INSERT <key> <value>`, `GET <key>`, `UPDATE <key> <value>`, `UPSERT <key> <value>`, `DELETE <key>`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SCAN <startKey> <endKey>`, `STATS`, `COMPACT`, `FLUSH`, `HELP`, and `EXIT`.
 
 ## Project Structure
 - `storage` — Disk manager, raw page abstraction, slotted-page layout, metadata page, buffer pool manager, and CRC32C write-ahead log
 - `index` — Disk-backed B+ Tree index (`BTreeIndex`, `BTreeLeafPage`, `BTreeInternalPage`)
-- `table` — Unified `Table` API coordinating data pages, index pages, CRUD operations, stats, compaction, and WAL crash recovery
+- `table` — Unified `Table` API coordinating data pages, index pages, CRUD operations, transactions, stats, compaction, and WAL crash recovery
 - `cli` — Interactive command-line REPL (`GuckiDBCli`)
 - `execution` — *(Planned)* Query execution operators
 - `parser` — *(Planned)* SQL lexer, parser, and planner
@@ -45,12 +49,12 @@ The storage engine, B+ Tree index, crash-safe table layer, and interactive CLI a
 - [x] Buffer pool manager with pin counts, dirty tracking, and LRU eviction (`BufferPoolManager`)
 - [x] B+ Tree indexing with point lookups, linked-leaf range scans, cascading splits, and in-place `RecordId` updates (`BTreeIndex`)
 - [x] Persistent `MetaPage` header for reopening `index.db` across restarts
-- [x] Multi-page `Table` layer with `INSERT`, `GET`, `UPDATE`, `DELETE`, and `SCAN`
+- [x] Multipage `Table` layer with `INSERT`, `GET`, `UPDATE`, `DELETE`, and `SCAN`
 - [x] Write-Ahead Log (`wal.log`) with `CRC32C` checksums and crash recovery (`WriteAheadLog`)
 - [x] Interactive CLI/REPL (`GuckiDBCli`)
 - [x] Engine metrics (`STATS`) and table-level compaction (`COMPACT`) for tombstone reclamation
 - [x] Strict `INSERT` duplicate rejection vs. explicit `UPSERT`
-- [ ] Transactions (`BEGIN` / `COMMIT` / `ROLLBACK`)
+- [x] Transactions (`BEGIN` / `COMMIT` / `ROLLBACK`)
 - [ ] Schemas and binary tuple serialization
 - [ ] Volcano-style execution engine (Scan, Filter, Project, Join)
 - [ ] SQL lexer, parser, and planner
