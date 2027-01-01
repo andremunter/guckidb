@@ -1,5 +1,9 @@
 package com.thegucki.guckidb.cli;
 
+import com.thegucki.guckidb.schema.Column;
+import com.thegucki.guckidb.schema.DataType;
+import com.thegucki.guckidb.schema.Schema;
+import com.thegucki.guckidb.schema.Tuple;
 import com.thegucki.guckidb.table.Table;
 
 import java.io.IOException;
@@ -11,6 +15,11 @@ import java.util.Locale;
 public class GuckiDBCli {
     private static final int DEFAULT_POOL_SIZE = 16;
     private static final Path DEFAULT_DATA_DIR = Path.of("gucki-db-data");
+    private static final Schema schema = new Schema(List.of(
+            new Column("id", DataType.INT),
+            new Column("active", DataType.BOOL),
+            new Column("name", DataType.STRING)
+    ));
 
     static void main(String[] args) {
         Path dataDir = args.length > 0 ? Path.of(args[0]) : DEFAULT_DATA_DIR;
@@ -22,7 +31,7 @@ public class GuckiDBCli {
             return;
         }
 
-        try (Table table = Table.openOrCreate(dataDir, DEFAULT_POOL_SIZE)) {
+        try (Table table = Table.openOrCreate(dataDir, DEFAULT_POOL_SIZE, schema)) {
 
             IO.println("===== GuckiDB ready. Data dir: " + dataDir.toAbsolutePath());
             IO.println("Type HELP for commands, EXIT to quit");
@@ -41,6 +50,39 @@ public class GuckiDBCli {
         }
 
         IO.println("HEJDÅ");
+    }
+
+    private static Tuple parseTuple(String raw) {
+        String trimmed = raw.trim();
+        String[] tokens = trimmed.split("\\s+", schema.columnCount());
+        if (tokens.length != schema.columnCount()) {
+            throw new IllegalArgumentException("Expected " + schema.columnCount() + " column value(s), got " + tokens.length);
+        }
+
+        Object[] values = new Object[schema.columnCount()];
+        for (int i = 0; i < schema.columnCount(); i++) {
+            String token = tokens[i];
+            if (token.equalsIgnoreCase("NULL")) {
+                values[i] = null;
+                continue;
+            }
+
+            DataType type = schema.getColumn(i).type();
+            values[i] = switch (type) {
+                case INT    -> Integer.parseInt(token);
+                case LONG   -> Long.parseLong(token);
+                case BOOL   -> parseBool(token);
+                case STRING -> token;
+            };
+        }
+
+        return new Tuple(values);
+    }
+
+    private static boolean parseBool(String token) {
+        if (token.equalsIgnoreCase("true")) return true;
+        if (token.equalsIgnoreCase("false")) return false;
+        throw new IllegalArgumentException("Expected boolean (true/false), got '" + token + "'");
     }
 
     private static boolean handleCommand(Table table, String line) {
@@ -79,7 +121,7 @@ public class GuckiDBCli {
                 default         -> IO.println(String.format("Unknown command: %s (type HELP for commands)", cmd));
             }
         } catch (NumberFormatException e) {
-            IO.println("ERROR: Key must be an integer");
+            IO.println("ERROR: Invalid number format: " + e.getMessage());
         } catch (IllegalArgumentException | IllegalStateException | IOException e) {
             IO.println("ERROR: " + e.getMessage());
         }
@@ -89,13 +131,14 @@ public class GuckiDBCli {
 
     private static void handleInsert(Table table, String[] parts) throws IOException {
         if (parts.length < 3) {
-            IO.println("Usage: INSERT <key> <value>");
+            IO.println("Usage: INSERT <key> <values...>");
             return;
         }
         int key = Integer.parseInt(parts[1]);
         String value = parts[2];
-        table.insert(key, value);
-        IO.println("OK! Inserted key '" + key + "' with value '" + value + "'");
+        Tuple row = parseTuple(value);
+        table.insert(key, row);
+        IO.println("OK! Inserted key '" + key + "' with row '" + row + "'");
     }
 
     private static void handleUpsert(Table table, String[] parts) throws IOException {
@@ -105,8 +148,9 @@ public class GuckiDBCli {
         }
         int key = Integer.parseInt(parts[1]);
         String value = parts[2];
-        boolean updated = table.upsert(key, value);
-        IO.println((updated ? "OK: Updated" : "OK: Inserted") + " key '" + key + "' with value '" + value + "'");
+        Tuple row = parseTuple(value);
+        boolean updated = table.upsert(key, row);
+        IO.println((updated ? "OK: Updated" : "OK: Inserted") + " key '" + key + "' with row '" + row + "'");
     }
 
     private static void handleGet(Table table, String[] parts) throws IOException {
@@ -115,8 +159,8 @@ public class GuckiDBCli {
             return;
         }
         int key = Integer.parseInt(parts[1]);
-        String value = table.get(key);
-        IO.println(value != null ? value : "(not found)");
+        Tuple row = table.get(key);
+        IO.println(row != null ? row : "(not found)");
     }
 
     private static void handleUpdate(Table table, String[] parts) throws IOException {
@@ -126,7 +170,8 @@ public class GuckiDBCli {
         }
         int key = Integer.parseInt(parts[1]);
         String newValue = parts[2];
-        IO.println(table.update(key, newValue)
+        Tuple row = parseTuple(newValue);
+        IO.println(table.update(key, row)
                 ? "OK: Key = " + key + ", UPDATE value = " + newValue
                 : "(not found)");
     }
@@ -147,7 +192,7 @@ public class GuckiDBCli {
         }
         int startKey = Integer.parseInt(parts[1]);
         int endKey = Integer.parseInt(parts[2]);
-        List<String> rows = table.rangeScan(startKey, endKey);
+        List<Tuple> rows = table.rangeScan(startKey, endKey);
         if (rows.isEmpty()) {
             IO.println("(empty)");
             return;
@@ -189,19 +234,19 @@ public class GuckiDBCli {
     private static void printHelp() {
         IO.println("""
                 Commands:
-                INSERT  <key> <value>       Insert a row
-                GET <key>                   Fetch a row by integer key
-                UPDATE <key> <value>        Update an existing row
-                UPSERT <key> <value>        Insert a row, or overwrite if key exists
-                DELETE <key>                Delete a row by key
-                BEGIN                       Start a transaction (buffer writes until COMMIT)
-                COMMIT                      Commit active transaction changes
-                ROLLBACK                    Discard all changes in the active transaction
-                SCAN <startKey> <endKey>    Range scan (inclusive)
-                STATS                       Show page counts, live/tombstoned rows, WAL size and pool metrics
-                COMPACT                     Rebuild data/index files to reclaim tombstones and shrink pages
-                FLUSH                       Flush pages to disk and clear WriteAheadLog
-                HELP                        Print this message :) (in case you didnt know you already did that)
-                EXIT                        Flush, close and exit""");
+                INSERT <key> <id> <active> <name>   Insert a row
+                GET <key>                           Fetch a row by integer key
+                UPDATE <key> <id> <active> <name>   Update an existing row
+                UPSERT <key> <id> <active> <name>   Insert a row, or overwrite if key exists
+                DELETE <key>                        Delete a row by key
+                BEGIN                               Start a transaction (buffer writes until COMMIT)
+                COMMIT                              Commit active transaction changes
+                ROLLBACK                            Discard all changes in the active transaction
+                SCAN <startKey> <endKey>            Range scan (inclusive)
+                STATS                               Show page counts, live/tombstoned rows, WAL size and pool metrics
+                COMPACT                             Rebuild data/index files to reclaim tombstones and shrink pages
+                FLUSH                               Flush pages to disk and clear WriteAheadLog
+                HELP                                Print this message :) (in case you didnt know you already did that)
+                EXIT                                Flush, close and exit""");
     }
 }

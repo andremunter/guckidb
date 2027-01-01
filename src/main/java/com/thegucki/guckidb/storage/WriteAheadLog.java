@@ -3,7 +3,6 @@ package com.thegucki.guckidb.storage;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
@@ -38,7 +37,7 @@ public class WriteAheadLog implements AutoCloseable {
         }
     }
 
-    public record LogRecord(OpType opType, int txId, int key, String value) {}
+    public record LogRecord(OpType opType, int txId, int key, byte[] value) {}
 
     private static final int HEADER_SIZE = 1 + Integer.BYTES + Integer.BYTES + Integer.BYTES; // 1 + 4 + 4 + 4 IS 13 FOR ANYONE ASKING LOL BECAUSE IT USED TO BE 9 XD,
     private static final int CRC_SIZE = Integer.BYTES; // 4 bytes, heh :]
@@ -56,11 +55,11 @@ public class WriteAheadLog implements AutoCloseable {
         this.channel.position(this.channel.size());
     }
 
-    public void logInsert(int txId, int key, String value) throws IOException {
+    public void logInsert(int txId, int key, byte[] value) throws IOException {
         append(OpType.INSERT, txId, key, value);
     }
 
-    public void logUpdate(int txId, int key, String value) throws IOException {
+    public void logUpdate(int txId, int key, byte[] value) throws IOException {
         append(OpType.UPDATE, txId, key, value);
     }
 
@@ -130,8 +129,8 @@ public class WriteAheadLog implements AutoCloseable {
                 break; // checksum mismatch (corrupted / torn write)
             }
 
-            String value = (opType == OpType.INSERT || opType == OpType.UPDATE)
-                    ? new String(valueBytes, StandardCharsets.UTF_8)
+            byte[] value = (opType == OpType.INSERT || opType == OpType.UPDATE)
+                    ? valueBytes
                     : null;
 
             records.add(new LogRecord(opType, txId, key, value));
@@ -147,8 +146,8 @@ public class WriteAheadLog implements AutoCloseable {
         channel.force(true);
     }
 
-    private void append(OpType opType, int txId, int key, String value) throws IOException {
-        byte[] valueBytes = (value == null) ? new byte[0] : value.getBytes(StandardCharsets.UTF_8);
+    private void append(OpType opType, int txId, int key, byte[] value) throws IOException {
+        byte[] valueBytes = (value == null) ? new byte[0] : value;
         int payLoadAndHeaderLen = HEADER_SIZE + valueBytes.length;
         ByteBuffer buffer = ByteBuffer.allocate(payLoadAndHeaderLen + CRC_SIZE);
 

@@ -1,6 +1,9 @@
 package com.thegucki.guckidb.table;
 
 import com.thegucki.guckidb.index.BTreeIndex;
+import com.thegucki.guckidb.schema.Schema;
+import com.thegucki.guckidb.schema.Tuple;
+import com.thegucki.guckidb.schema.TupleSerializer;
 import com.thegucki.guckidb.storage.*;
 
 import java.io.IOException;
@@ -21,17 +24,19 @@ public class Table implements AutoCloseable {
             int oldDataPages, int newDataPages,
             int oldIndexPages, int newIndexPages
     ) {}
-    public record PendingOp(WriteAheadLog.OpType opType, int key, String value) {}
+    public record PendingOp(WriteAheadLog.OpType opType, int key, byte[] value) {}
 
     private boolean inTransaction = false;
     private int activeTxId = -1;
     private int nextTxId = 1;
     private final List<PendingOp> pendingOps = new ArrayList<>();
     // uncommited overlay. key -> new value (null means deleted in this tx)
-    private final Map<Integer, String> pendingOverlay = new HashMap<>();
+    private final Map<Integer, byte[]> pendingOverlay = new HashMap<>();
 
     private final Path dir;
     private final int poolSize;
+
+    private final Schema schema;
 
     private DiskManager dataDisk;
     private DiskManager indexDisk;
@@ -42,9 +47,10 @@ public class Table implements AutoCloseable {
 
     private int currentDataPageId;
 
-    private Table(Path dir, int poolSize) throws IOException {
+    private Table(Path dir, int poolSize, Schema schema) throws IOException {
         this.dir = dir;
         this.poolSize = poolSize;
+        this.schema = schema;
         
         openStorage();
 
@@ -52,50 +58,52 @@ public class Table implements AutoCloseable {
         recoverFromWal();
     }
 
-    public static Table openOrCreate(Path dir, int poolSize) throws IOException {
-        return new Table(dir, poolSize);
+    public static Table openOrCreate(Path dir, int poolSize, Schema schema) throws IOException {
+        return new Table(dir, poolSize, schema);
     }
 
-    public void insert(int key, String value) throws IOException {
+    public void insert(int key, Tuple row) throws IOException {
+        byte[] bytes = TupleSerializer.serialize(row, schema);
         if (get(key) != null) {
             throw new IllegalArgumentException("Key already exists: " + key);
         }
         if (inTransaction) {
-            wal.logInsert(activeTxId, key, value);
-            pendingOps.add(new PendingOp(WriteAheadLog.OpType.INSERT, key, value));
-            pendingOverlay.put(key, value);
+            wal.logInsert(activeTxId, key, bytes);
+            pendingOps.add(new PendingOp(WriteAheadLog.OpType.INSERT, key, bytes));
+            pendingOverlay.put(key, bytes);
             return;
         }
         int txId = nextTxId++;
         wal.logBegin(txId);
-        wal.logInsert(txId, key, value);
+        wal.logInsert(txId, key, bytes);
         wal.logCommit(txId);
-        applyInsertOrReplace(key, value);
+        applyInsertOrReplace(key, bytes);
     }
 
-    public boolean upsert(int key, String value) throws IOException {
+    public boolean upsert(int key, Tuple row) throws IOException {
+        byte[] bytes = TupleSerializer.serialize(row, schema);
         boolean exists = get(key) != null;
         if (inTransaction) {
             WriteAheadLog.OpType op = exists ? WriteAheadLog.OpType.UPDATE : WriteAheadLog.OpType.INSERT;
             if (exists) {
-                wal.logUpdate(activeTxId, key, value);
+                wal.logUpdate(activeTxId, key, bytes);
             } else {
-                wal.logInsert(activeTxId, key, value);
+                wal.logInsert(activeTxId, key, bytes);
             }
-            pendingOps.add(new PendingOp(op, key, value));
-            pendingOverlay.put(key, value);
+            pendingOps.add(new PendingOp(op, key, bytes));
+            pendingOverlay.put(key, bytes);
             return exists;
         }
         int txId = nextTxId++;
         wal.logBegin(txId);
 
         if (exists) {
-            wal.logUpdate(txId, key, value);
+            wal.logUpdate(txId, key, bytes);
         } else {
-            wal.logInsert(txId, key, value);
+            wal.logInsert(txId, key, bytes);
         }
         wal.logCommit(txId);
-        applyInsertOrReplace(key, value);
+        applyInsertOrReplace(key, bytes);
         return exists;
     }
 
@@ -116,20 +124,21 @@ public class Table implements AutoCloseable {
         return applyDelete(key);
     }
 
-    public boolean update(int key, String newValue) throws IOException {
+    public boolean update(int key, Tuple newValue) throws IOException {
+        byte[] bytes = TupleSerializer.serialize(newValue, schema);
         if (get(key) == null) return false;
 
         if (inTransaction) {
-            wal.logUpdate(activeTxId, key, newValue);
-            pendingOps.add(new PendingOp(WriteAheadLog.OpType.UPDATE, key, newValue));
-            pendingOverlay.put(key, newValue);
+            wal.logUpdate(activeTxId, key, bytes);
+            pendingOps.add(new PendingOp(WriteAheadLog.OpType.UPDATE, key, bytes));
+            pendingOverlay.put(key, bytes);
             return true;
         }
         int txId = nextTxId++;
         wal.logBegin(txId);
-        wal.logUpdate(txId, key, newValue);
+        wal.logUpdate(txId, key, bytes);
         wal.logCommit(txId);
-        return applyUpdate(key, newValue);
+        return applyUpdate(key, bytes);
     }
 
     public void begin() throws IOException {
@@ -169,30 +178,32 @@ public class Table implements AutoCloseable {
         clearTransactionState();
     }
 
-    public String get(int key) throws IOException {
+    public Tuple get(int key) throws IOException {
         if (inTransaction && pendingOverlay.containsKey(key)) {
-            return pendingOverlay.get(key);
+            byte[] poBytes = pendingOverlay.get(key);
+            return (poBytes == null) ? null : TupleSerializer.deserialize(poBytes, schema);
         }
         BTreeIndex.RecordId rid = treeIndex.search(key);
         if (rid == null) return null;
 
         Page dataPageRaw = dataBpm.fetchPage(rid.pageId());
         SlottedPage slottedPage = new SlottedPage(dataPageRaw);
-        String value = slottedPage.getString(rid.slotId());
+        byte[] bytes = slottedPage.get(rid.slotId());
         dataBpm.unpinPage(rid.pageId(), false);
-        return value;
+
+        return (bytes == null) ? null : TupleSerializer.deserialize(bytes, schema);
     }
 
-    public List<String> rangeScan(int startKey, int endKey) throws IOException {
+    public List<Tuple> rangeScan(int startKey, int endKey) throws IOException {
         List<BTreeIndex.RecordId> recordIds = treeIndex.rangeScan(startKey, endKey);
-        List<String> results = new ArrayList<>(recordIds.size());
+        List<Tuple> results = new ArrayList<>(recordIds.size());
 
         for (BTreeIndex.RecordId rid : recordIds) {
             Page dataPageRaw = dataBpm.fetchPage(rid.pageId());
             SlottedPage slottedPage = new SlottedPage(dataPageRaw);
-            String value = slottedPage.getString(rid.slotId());
+            byte[] bytes = slottedPage.get(rid.slotId());
             dataBpm.unpinPage(rid.pageId(), false);
-            if (value != null) results.add(value);
+            if (bytes != null) results.add(TupleSerializer.deserialize(bytes, schema));
         }
         return results;
     }
@@ -266,21 +277,21 @@ public class Table implements AutoCloseable {
                 BTreeIndex.RecordId rid = entry.recordId();
                 Page oldRawPage = dataBpm.fetchPage(rid.pageId());
                 SlottedPage oldPage = new SlottedPage(oldRawPage);
-                String value = oldPage.getString(rid.slotId());
+                byte[] bytes = oldPage.get(rid.slotId());
                 dataBpm.unpinPage(rid.pageId(), false);
 
-                if (value == null) continue; // skip tombstoned keys
+                if (bytes == null) continue; // skip tombstoned keys
 
                 Page dstRawPage = newDataBpm.fetchPage(newCurrentDataPageId);
                 SlottedPage dstPage = new SlottedPage(dstRawPage);
-                int slotId = dstPage.insertString(value);
+                int slotId = dstPage.insert(bytes);
 
                 if (slotId == -1) { // page full, allocate new page
                     newDataBpm.unpinPage(newCurrentDataPageId, false);
                     newCurrentDataPageId++;
                     Page nextRawPage = newDataBpm.newPage(newCurrentDataPageId);
                     SlottedPage nextPage = new SlottedPage(nextRawPage, true);
-                    slotId = nextPage.insertString(value);
+                    slotId = nextPage.insert(bytes);
                     newDataBpm.unpinPage(newCurrentDataPageId, true);
                 } else {
                     newDataBpm.unpinPage(newCurrentDataPageId, true);
@@ -345,7 +356,7 @@ public class Table implements AutoCloseable {
         }
     }
 
-    private void applyInsertOrReplace(int key, String value) throws IOException {
+    private void applyInsertOrReplace(int key, byte[] value) throws IOException {
         BTreeIndex.RecordId existingRid = treeIndex.search(key);
         if (existingRid != null) {
             Page existingRawPage = dataBpm.fetchPage(existingRid.pageId());
@@ -382,7 +393,7 @@ public class Table implements AutoCloseable {
         return true;
     }
 
-    private boolean applyUpdate(int key, String newValue) throws IOException {
+    private boolean applyUpdate(int key, byte[] newValue) throws IOException {
         BTreeIndex.RecordId oldRid = treeIndex.search(key);
         if (oldRid == null) return false;
 
@@ -428,11 +439,11 @@ public class Table implements AutoCloseable {
         flush();
     }
 
-    private BTreeIndex.RecordId appendRow(String value) throws IOException {
+    private BTreeIndex.RecordId appendRow(byte[] value) throws IOException {
         // try insert data into current SlottedPage
         Page dataPageRaw = dataBpm.fetchPage(currentDataPageId);
         SlottedPage dataPage = new SlottedPage(dataPageRaw);
-        int slotId = dataPage.insertString(value);
+        int slotId = dataPage.insert(value);
 
         // if dataPage is full, allocate new SlottedPage and insert there instead
         if (slotId == -1) {
@@ -441,7 +452,7 @@ public class Table implements AutoCloseable {
             currentDataPageId++;
             Page newRawPage = dataBpm.newPage(currentDataPageId);
             SlottedPage newSlottedPage = new SlottedPage(newRawPage, true);
-            slotId = newSlottedPage.insertString(value);
+            slotId = newSlottedPage.insert(value);
             if (slotId == -1) { // -1 = new row is too big to fit the new 4kb page
                 dataBpm.unpinPage(currentDataPageId, true);
                 throw new IllegalArgumentException("Row exceeds 4KB page size");
