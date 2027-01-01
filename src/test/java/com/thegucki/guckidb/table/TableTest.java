@@ -1,9 +1,6 @@
 package com.thegucki.guckidb.table;
 
-import com.thegucki.guckidb.schema.Column;
-import com.thegucki.guckidb.schema.DataType;
-import com.thegucki.guckidb.schema.Schema;
-import com.thegucki.guckidb.schema.Tuple;
+import com.thegucki.guckidb.schema.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -15,13 +12,15 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 public class TableTest {
-    private final Schema schema = new Schema(List.of(
+    private final Schema SCHEMA = new Schema(List.of(
             new Column("stringValue", DataType.STRING)
     ));
 
@@ -53,6 +52,84 @@ public class TableTest {
         );
     }
 
+    @Test
+    void rawScanOnEmptyTableReturnsNullImmediately(@TempDir Path tempDir) throws IOException {
+        try (Table table = Table.openOrCreate(tempDir, 10, SCHEMA);
+             Table.RawScanCursor cursor = table.openRawScan()) {
+            assertNull(cursor.next());
+            assertNull(cursor.next());
+        }
+    }
+
+    @Test
+    void rawScanSpansMultiplePagesAndSkipsTombstones(@TempDir Path tempDir) throws IOException{
+        String payload = "x".repeat(120); // force multiple 4kb pages
+        Set<Tuple> expected = new HashSet<>();
+
+        try (Table table = Table.openOrCreate(tempDir, 10, SCHEMA)) {
+            for (int key = 0; key < 200; key++) {
+                table.insert(key, new Tuple("row-" + key + "-" + payload));
+            }
+
+            // delete half the rows and update a few to create tombstones
+            for (int key = 0; key < 100; key++) {
+                assertTrue(table.delete(key));
+            }
+            for (int key = 100; key < 105; key++) {
+                Tuple updated = new Tuple("updated-" + key);
+                assertTrue(table.update(key, updated));
+                expected.add(updated);
+            }
+            for (int key = 105; key < 200; key++) {
+                expected.add(new Tuple("row-" + key + "-" + payload));
+            }
+
+            table.flush();
+            assertTrue(table.stats().dataPages() > 1);
+
+            Set<Tuple> actual = new HashSet<>();
+            try (Table.RawScanCursor cursor = table.openRawScan()) {
+                byte[] bytes;
+                while ((bytes = cursor.next()) != null) {
+                    actual.add(TupleSerializer.deserialize(bytes, table.getSchema()));
+                }
+            }
+
+            assertEquals(expected, actual);
+        }
+    }
+
+    @Test
+    void rawScanEarlyCloseUnpinsPageAndRejectsNext(@TempDir Path tempDir) throws IOException {
+        try (Table table = Table.openOrCreate(tempDir, 1, SCHEMA)) {
+            String payload = "x".repeat(120);
+            for (int key = 0; key < 50; key++) {
+                table.insert(key, new Tuple("row-" + key + "-" + payload));
+            }
+
+            Table.RawScanCursor cursor = table.openRawScan();
+            assertNotNull(cursor.next());
+            cursor.close();
+
+            assertThrows(IllegalStateException.class, cursor::next);
+
+            // one would think closing a closed cursor could crash something but in reality it closes nothing
+            assertDoesNotThrow(cursor::close);
+
+            assertEquals(new Tuple("row-49-" + payload), table.get(49));
+            assertEquals(new Tuple("row-0-" + payload), table.get(0));
+        }
+    }
+
+    @Test
+    void rawScanRejectsActiveTransaction(@TempDir Path tempDir) throws IOException {
+        try (Table table = Table.openOrCreate(tempDir, 10, SCHEMA)) {
+            table.begin();
+            assertThrows(IllegalStateException.class, table::openRawScan);
+            table.rollback();
+        }
+    }
+
     @ParameterizedTest
     @MethodSource("multiTypeRows")
     void multiColumnRowsSurviveRollbackCompactAndCrash(Tuple initial, Tuple updated, @TempDir Path tempDir) throws IOException {
@@ -68,7 +145,7 @@ public class TableTest {
         table.rollback();
         assertEquals(initial, table.get(1));
 
-        // compact should perserve raw tuple bytes
+        // compact should preserve raw tuple bytes
         table.compact();
         assertEquals(initial, table.get(1));
 
@@ -119,14 +196,14 @@ public class TableTest {
         int count = 500;
         String payLoad = "x".repeat(120); // force multiple 4kb data pages
 
-        try (Table table = Table.openOrCreate(tempDir, 10, schema)) {
+        try (Table table = Table.openOrCreate(tempDir, 10, SCHEMA)) {
             for (int key = 0; key < count; key++) {
                 table.insert(key, new Tuple("row-" + key + "-" + payLoad));
             }
         }
 
         // reopen
-        try (Table reopenedTable = Table.openOrCreate(tempDir, 10, schema)) {
+        try (Table reopenedTable = Table.openOrCreate(tempDir, 10, SCHEMA)) {
             for (int key = 0; key < count; key++) {
                 assertEquals(new Tuple("row-" + key + "-" + payLoad), reopenedTable.get(key));
             }
@@ -145,7 +222,7 @@ public class TableTest {
 
     @Test
     void updateAndDeletePersistsAcrossRestart(@TempDir Path tempDir) throws IOException {
-        try (Table table = Table.openOrCreate(tempDir, 10, schema)) {
+        try (Table table = Table.openOrCreate(tempDir, 10, SCHEMA)) {
             table.insert(1, new Tuple("Viktor"));
             table.insert(2, new Tuple("Fredrik"));
             table.insert(3, new Tuple("Andre"));
@@ -168,7 +245,7 @@ public class TableTest {
         }
 
         // reopen and verify
-        try (Table reopenedTable = Table.openOrCreate(tempDir, 10, schema)) {
+        try (Table reopenedTable = Table.openOrCreate(tempDir, 10, SCHEMA)) {
             assertNull(reopenedTable.get(1));
             assertEquals(new Tuple("Viktor got deleted, so here is Hallis with a longer value"), reopenedTable.get(2));
             assertEquals(new Tuple("Andre"), reopenedTable.get(3));
@@ -182,7 +259,7 @@ public class TableTest {
 
     @Test
     void recoversUnflushedMutationsAfterCrash(@TempDir Path tempDir) throws IOException {
-        Table table = Table.openOrCreate(tempDir, 10, schema);
+        Table table = Table.openOrCreate(tempDir, 10, SCHEMA);
         table.insert(1, new Tuple("Hallis"));
         table.insert(2, new Tuple("Andre"));
         table.insert(3, new Tuple("Viktor"));
@@ -194,7 +271,7 @@ public class TableTest {
         table.simulateCrash();
 
         //reopen, verify WAL recovered exact state
-        try (Table recoveredTable = Table.openOrCreate(tempDir, 10, schema)) {
+        try (Table recoveredTable = Table.openOrCreate(tempDir, 10, SCHEMA)) {
             assertNull(recoveredTable.get(1));
             assertEquals(new Tuple("Viktor updated"), recoveredTable.get(3));
             assertEquals(
@@ -208,7 +285,7 @@ public class TableTest {
 
     @Test
     void ignoresTruncatedTrailingWalRecordDuringRecovery(@TempDir Path tempDir) throws IOException {
-        Table table = Table.openOrCreate(tempDir, 10, schema);
+        Table table = Table.openOrCreate(tempDir, 10, SCHEMA);
         table.insert(1, new Tuple("Hallis"));
         table.insert(2, new Tuple("Ahmet"));
         table.simulateCrash();
@@ -221,7 +298,7 @@ public class TableTest {
         partial.put(new byte[] {'a', 'b', 'c'} );
         Files.write(walPath, partial.array(), StandardOpenOption.APPEND);
 
-        try (Table recovered = Table.openOrCreate(tempDir, 10, schema)) {
+        try (Table recovered = Table.openOrCreate(tempDir, 10, SCHEMA)) {
             assertEquals(new Tuple("Hallis"), recovered.get(1));
             assertEquals(new Tuple("Ahmet"), recovered.get(2));
             assertNull(recovered.get(3));
@@ -235,20 +312,20 @@ public class TableTest {
 
     @Test
     void ignoresCorruptedTrailingWalRecordDuringRecovery(@TempDir Path tempDir) throws IOException {
-        Table table = Table.openOrCreate(tempDir, 10, schema);
+        Table table = Table.openOrCreate(tempDir, 10, SCHEMA);
         table.insert(1, new Tuple("Andre"));
         table.insert(2, new Tuple("Andre again"));
         table.insert(3, new Tuple("Andre x3"));
         table.simulateCrash();
 
-        // flip a byte inside the trailing records payloard (just before its 4byte crc)
+        // flip a byte inside the trailing records payload (just before its 4byte crc)
         Path walPath = tempDir.resolve("wal.log");
         byte[] walBytes = Files.readAllBytes(walPath);
         int corruptedIndex = walBytes.length - Integer.BYTES - 1;
         walBytes[corruptedIndex] ^= 0xFF;
         Files.write(walPath, walBytes);
 
-        try (Table recoveredTable = Table.openOrCreate(tempDir, 10, schema)) {
+        try (Table recoveredTable = Table.openOrCreate(tempDir, 10, SCHEMA)) {
             assertEquals(new Tuple("Andre"), recoveredTable.get(1));
             assertEquals(new Tuple("Andre again"), recoveredTable.get(2));
             assertNull(recoveredTable.get(3));
@@ -265,8 +342,8 @@ public class TableTest {
     void compactReclaimsTombstonesAndShrinksDataPages(@TempDir Path tempDir) throws IOException {
         String payload = "x".repeat(200);
 
-        try (Table table = Table.openOrCreate(tempDir, 10, schema)) {
-            // inserting 200 rows (~200 bytes ea) to spull across multiple pages
+        try (Table table = Table.openOrCreate(tempDir, 10, SCHEMA)) {
+            // inserting 200 rows (~200 bytes ea) to spill across multiple pages
             for (int key = 0; key < 200; key++) {
                 table.insert(key, new Tuple("row-" + key + "-" + payload));
             }
@@ -308,7 +385,7 @@ public class TableTest {
         }
 
         // reopen and verify compacted files persisted
-        try (Table reopenedTable = Table.openOrCreate(tempDir, 10, schema)) {
+        try (Table reopenedTable = Table.openOrCreate(tempDir, 10, SCHEMA)) {
             Table.TableStats stats = reopenedTable.stats();
             assertEquals(20, stats.liveRows());
             assertEquals(0, stats.tombstonedSlots());
@@ -320,7 +397,7 @@ public class TableTest {
 
     @Test
     void insertRejectsDuplicatesWhileUpsertOverwritesAndReinsertsDeleted(@TempDir Path tempDir) throws IOException {
-        try (Table table = Table.openOrCreate(tempDir, 10, schema)) {
+        try (Table table = Table.openOrCreate(tempDir, 10, SCHEMA)) {
             table.insert(1, new Tuple("first"));
             table.flush();
 
@@ -348,7 +425,7 @@ public class TableTest {
         }
 
         // reopen and verify
-        try (Table reopenedTable = Table.openOrCreate(tempDir, 10, schema)) {
+        try (Table reopenedTable = Table.openOrCreate(tempDir, 10, SCHEMA)) {
             assertEquals(new Tuple("reinserted"), reopenedTable.get(1));
             assertEquals(new Tuple("created-by-upsert"), reopenedTable.get(2));
             assertEquals(
@@ -361,7 +438,7 @@ public class TableTest {
 
     @Test
     void transactionCommitPersistsAndRollbackDiscards(@TempDir Path tempDir) throws IOException {
-        try (Table table = Table.openOrCreate(tempDir, 10, schema)) {
+        try (Table table = Table.openOrCreate(tempDir, 10, SCHEMA)) {
             table.insert(1, new Tuple("initial"));
 
             // rolled-back transaction
@@ -385,14 +462,14 @@ public class TableTest {
             assertEquals(new Tuple("committed-update"), table.get(1));
         }
 
-        try (Table reopened = Table.openOrCreate(tempDir, 10, schema)) {
+        try (Table reopened = Table.openOrCreate(tempDir, 10, SCHEMA)) {
             assertEquals(new Tuple("committed-row"), reopened.get(2));
             assertEquals(new Tuple("committed-update"), reopened.get(1));
         }
     }
 
     @Test void crashRecoveryIgnoresUncommittedAndRolledBackTransactions(@TempDir Path tempDir) throws IOException {
-        Table table = Table.openOrCreate(tempDir, 10, schema);
+        Table table = Table.openOrCreate(tempDir, 10, SCHEMA);
         table.insert(1, new Tuple("base"));
 
         // rolled back before a later commit
@@ -412,7 +489,7 @@ public class TableTest {
         table.delete(1);
         table.simulateCrash();
 
-        try (Table recovered = Table.openOrCreate(tempDir, 10, schema)) {
+        try (Table recovered = Table.openOrCreate(tempDir, 10, SCHEMA)) {
             assertEquals(new Tuple("base"), recovered.get(1));
             assertNull(recovered.get(2));
             assertEquals(new Tuple("committed"), recovered.get(3));
@@ -422,7 +499,7 @@ public class TableTest {
 
     @Test
     void invalidTransactionOperationsThrow(@TempDir Path tempDir) throws IOException {
-        try (Table table = Table.openOrCreate(tempDir, 10, schema)) {
+        try (Table table = Table.openOrCreate(tempDir, 10, SCHEMA)) {
             assertThrows(IllegalStateException.class, table::commit);
             assertThrows(IllegalStateException.class, table::rollback);
 

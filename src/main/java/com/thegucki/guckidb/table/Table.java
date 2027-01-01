@@ -30,7 +30,7 @@ public class Table implements AutoCloseable {
     private int activeTxId = -1;
     private int nextTxId = 1;
     private final List<PendingOp> pendingOps = new ArrayList<>();
-    // uncommited overlay. key -> new value (null means deleted in this tx)
+    // uncommitted overlay. key -> new value (null means deleted in this tx)
     private final Map<Integer, byte[]> pendingOverlay = new HashMap<>();
 
     private final Path dir;
@@ -328,6 +328,7 @@ public class Table implements AutoCloseable {
     }
 
     public boolean isInTransaction() { return inTransaction; }
+    public Schema getSchema() { return schema; }
 
     private void clearTransactionState() {
         inTransaction = false;
@@ -481,5 +482,80 @@ public class Table implements AutoCloseable {
         wal.close();
         indexDisk.close();
         dataDisk.close();
+    }
+
+
+    public RawScanCursor openRawScan() {
+        if (inTransaction) {
+            throw new IllegalStateException("Cannot run raw scan while a transaction is active");
+        }
+        return new RawScanCursor();
+    }
+
+
+    /**
+     * Sequential cursor over live rows in data.db
+     * Returns raw byte[] so callers can choose their decoding strategy
+     * (row-at-a-time TupleSerializer for Classic Volcano, or direct columnar
+     * decoding for Vectorized Volcano)
+     */
+    public final class RawScanCursor implements AutoCloseable {
+        private final int totalPages;
+        private int currentPageId;
+        private int nextSlotId;
+        private int currentSlotCount;
+        private SlottedPage currentPage = null;
+        private boolean closed = false;
+
+        private RawScanCursor() {
+            // use currentDataPageId + 1 instead of dataDisk.getPageCount() so newly
+            // allocated dirty pages still sitting in the buffer pool are included
+            this.totalPages = currentDataPageId + 1;
+        }
+
+        /** Returns the next live row's raw bytes, or null at end of file */
+        public byte[] next() throws IOException {
+            if (closed) {
+                throw new IllegalStateException("Scan cursor is closed");
+            }
+
+            while (true) {
+                if (currentPage == null) {
+                    if (currentPageId >= totalPages) return null; // end of file
+
+                    Page rawPage = dataBpm.fetchPage(currentPageId);
+                    currentPage = new SlottedPage(rawPage);
+                    currentSlotCount = currentPage.getSlotCount();
+                    nextSlotId = 0;
+                }
+
+                while (nextSlotId < currentSlotCount) {
+                    int slotId = nextSlotId++;
+                    byte[] bytes = currentPage.get(slotId);
+                    if (bytes != null) {
+                        return bytes; // live row
+                    }
+                    // null = tombstone, keep scannzo
+                }
+
+                // finished all slots on this page. unpin and advance
+                unpinCurrentPage();
+                currentPageId++;
+            }
+        }
+
+        private void unpinCurrentPage() {
+            if (currentPage != null) {
+                dataBpm.unpinPage(currentPageId, false);
+                currentPage = null;
+            }
+        }
+
+        @Override
+        public void close() {
+            if (closed) return;
+            closed = true;
+            unpinCurrentPage();
+        }
     }
 }

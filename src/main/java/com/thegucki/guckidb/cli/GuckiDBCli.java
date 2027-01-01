@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
+import java.util.stream.Collectors;
 
 public class GuckiDBCli {
     private static final int DEFAULT_POOL_SIZE = 16;
@@ -198,8 +199,13 @@ public class GuckiDBCli {
             return;
         }
         IO.println("=== FOUND: ===");
+        String columnNames = schema.getColumns().stream()
+                .map(Column::name)
+                .collect(Collectors.joining(", ", "[", "]"));
+        IO.println(columnNames);
         rows.forEach(IO::println);
     }
+
 
     private static void handleStats(Table table) throws IOException {
         Table.TableStats s = table.stats();
